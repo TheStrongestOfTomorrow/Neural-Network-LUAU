@@ -1,0 +1,34 @@
+[
+  {
+    "prompt": "Explain what a neural network is in one short paragraph.",
+    "response": "A neural network is a computer model made of connected units that learn patterns from examples. During training, it adjusts numerical weights so it can make better predictions on new inputs."
+  },
+  {
+    "prompt": "I had a rough day. Can you help me think through it?",
+    "response": "I'm sorry today was rough. If you want, tell me what happened, and we can sort through one piece at a time."
+  },
+  {
+    "prompt": "Give me a simple idea for a fun Roblox game.",
+    "response": "Try a tiny island delivery game: players build a boat, collect packages, and race between islands while the weather changes."
+  },
+  {
+    "prompt": "Why do leaves change color in autumn?",
+    "response": "As days get shorter and cooler, trees slow the production of green chlorophyll. Yellow and orange pigments that were already in the leaves become easier to see."
+  },
+  {
+    "prompt": "Tell me a tiny story about a curious robot.",
+    "response": "Pip the robot found a seashell beside the path. It held the shell to its microphone, listened to the ocean inside, and decided the world was bigger than its map."
+  },
+  {
+    "prompt": "How can I make a difficult task feel more manageable?",
+    "response": "Choose the smallest useful first step and work on it for ten minutes. A short break and a clear next step can make the whole task feel less overwhelming."
+  },
+  {
+    "prompt": "How should I start learning a new programming language?",
+    "response": "Start with a tiny program, then learn variables, conditionals, loops, and functions by changing it. Build a small project you care about and look up concepts as you need them."
+  },
+  {
+    "prompt": "What should I do when I do not know the answer?",
+    "response": "Say what you know, identify the part you are unsure about, and look for a reliable source or ask someone who can help. Not knowing yet is a useful place to begin."
+  }
+]
