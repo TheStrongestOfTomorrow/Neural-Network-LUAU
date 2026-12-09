@@ -1,0 +1,59 @@
+name: Validate ChatMind
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "tools/**"
+      - "tests/**"
+      - "data/prompts.jsonl"
+      - "data/evaluation_pairs.json"
+      - "requirements-teacher.txt"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/train-distill.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test bundler and teacher client
+        run: python -m unittest discover -s tests -v
+
+      - name: Install Luau runtime (Lune)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/lune.zip" \
+            https://github.com/lune-org/lune/releases/download/v0.11.2/lune-0.11.2-linux-x86_64.zip
+          mkdir -p "$RUNNER_TEMP/lune"
+          unzip -o "$RUNNER_TEMP/lune.zip" -d "$RUNNER_TEMP/lune"
+          chmod +x "$RUNNER_TEMP/lune/lune"
+          echo "$RUNNER_TEMP/lune" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/lune/lune" --version
+
+      - name: Trainability smoke test
+        run: lune run tests/neural_smoke.luau
+
+      - name: Build and verify single-file bundle
+        run: |
+          python tools/bundle.py
+          python tools/bundle.py --check
+
+      - name: Upload bundle preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChatMind-Luau-bundle
+          path: dist/ChatMind.lua
+          if-no-files-found: error
+          retention-days: 14

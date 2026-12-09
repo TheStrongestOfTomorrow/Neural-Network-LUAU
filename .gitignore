@@ -1,48 +1,38 @@
-```
-# Compiled and binary files
+# Python / generated test files
 *.pyc
-*.class
-*.o
-*.exe
-*.dll
-*.so
-*.a
-*.obj
-*.out
+__pycache__/
+.pytest_cache/
+.mypy_cache/
 
-# Dependencies
+# Local teacher output and training artifacts (never commit private/API data)
+data/teacher_pairs.json
+artifacts/
+.cache/
+
+# Dependencies and build output
 node_modules/
 venv/
 .venv/
-__pycache__/
-dist/
 build/
 target/
-.gradle/
-.mypy_cache/
-.pytest_cache/
+coverage/
+htmlcov/
 
-# Editors and IDEs
+# Editors and operating systems
 .vscode/
 .idea/
 *.swp
 *.swo
 *.tmp
-
-# System and environment
 .DS_Store
 Thumbs.db
+
+# Local secrets
 .env
 .env.local
 *.env.*
 
-# Logs and coverage
-*.log
-coverage/
-htmlcov/
-.coverage
-
-# Compressed files
+# Compressed archives
 *.zip
 *.gz
 *.tar
@@ -61,8 +51,3 @@ htmlcov/
 *.Z
 *.lz
 *.lzo
-*.tar.gz
-*.tar.bz2
-*.tar.xz
-*.tar.zst
-```

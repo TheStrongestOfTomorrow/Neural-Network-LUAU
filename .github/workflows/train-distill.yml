@@ -1,0 +1,94 @@
+name: Distill and promote ChatMind student
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "tools/**"
+      - "tests/**"
+      - "data/prompts.jsonl"
+      - "data/evaluation_pairs.json"
+      - "requirements-teacher.txt"
+      - ".github/workflows/train-distill.yml"
+  schedule:
+    # Sunday and Monday at 00:00 UTC.
+    - cron: "0 0 * * 0,1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chatmind-student-main
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      TRANSFORMERS_NO_ADVISORY_WARNINGS: "1"
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache the pinned public teacher checkpoint
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: smollm2-135m-instruct-aca5b9fdb001aaff9dde0b3459c93fe312d6e2bc
+
+      - name: Install CPU inference dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-teacher.txt
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Download pinned teacher and generate offline responses
+        run: python tools/distill_teacher.py
+
+      - name: Distill the custom Luau student
+        run: lune run tools/train_student.luau data/teacher_pairs.json
+
+      - name: Validate model and bundler
+        run: |
+          python -m unittest discover -s tests -v
+          lune run tests/neural_smoke.luau
+          python tools/bundle.py
+          python tools/bundle.py --check
+
+      - name: Promote improved weights and bundle directly to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f src/modules/neural_weights.lua
+          if git diff --cached --quiet; then
+            echo "No improved weights; production weights and bundle remain unchanged."
+            exit 0
+          fi
+          git add -f dist/ChatMind.lua
+          git commit -m "model: promote validated Luau student weights [skip ci]"
+          git push origin HEAD:main
+
+      - name: Upload distillation data and bundle report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatmind-distillation-${{ github.run_number }}
+          path: |
+            data/teacher_pairs.json
+            dist/ChatMind.lua
+          if-no-files-found: ignore
+          retention-days: 14

@@ -59,8 +59,8 @@ end
 ---@return string[]
 function Utils.getBigrams(tokens)
 	local bg = {}
-	for i = 1, #tokens-1 do 
-		t_insert(bg, tokens[i].."_"..tokens[i+1]) 
+	for i = 1, #tokens-1 do
+		t_insert(bg, tokens[i].."_"..tokens[i+1])
 	end
 	return bg
 end
@@ -70,8 +70,8 @@ end
 ---@return string[]
 function Utils.getTrigrams(tokens)
 	local tg = {}
-	for i = 1, #tokens-2 do 
-		t_insert(tg, tokens[i].."_"..tokens[i+1].."_"..tokens[i+2]) 
+	for i = 1, #tokens-2 do
+		t_insert(tg, tokens[i].."_"..tokens[i+1].."_"..tokens[i+2])
 	end
 	return tg
 end
