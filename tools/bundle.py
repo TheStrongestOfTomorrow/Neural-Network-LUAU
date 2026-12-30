@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
-OUTPUT = ROOT / "executor" / "AdaptivityAI.lua"
+OUTPUT = ROOT / "dist" / "AdaptAI.lua"
 REQUIRE_RE = re.compile(
     r"\brequire\s*\(\s*(script\.Parent(?:\.modules)?(?:\.[A-Za-z_]\w*)+)\s*\)"
 )
@@ -108,9 +108,9 @@ def main() -> int:
 
     if args.check:
         if not OUTPUT.is_file() or OUTPUT.read_text(encoding="utf-8") != result:
-            print("executor/AdaptivityAI.lua is missing or stale; run python tools/bundle.py")
+            print("dist/AdaptAI.lua is missing or stale; run python tools/bundle.py")
             return 1
-        print("executor/AdaptivityAI.lua is up to date")
+        print("dist/AdaptAI.lua is up to date")
         return 0
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)

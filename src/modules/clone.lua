@@ -6,6 +6,7 @@ local Core = require(script.Parent.core)
 local Brain = require(script.Parent.brain)
 local Perf = require(script.Parent.perf)
 local Learning = require(script.Parent.learning)
+local Optimize = require(script.Parent.optimize)
 
 local C = {
 	active = false,
@@ -91,6 +92,7 @@ local function pickTarget(hrp)
 				+ (lm.tag == "safe" and 10 or 0)
 				+ (visits < 3 and 30 or 0)
 				+ Learning.spatialInfluence(dist, 80) * 20
+				+ Optimize.targetBonus(pl, lm)
 			if score > bestScore then
 				bestScore, best = score, pos
 			end
@@ -185,9 +187,8 @@ function C.start()
 		Core.toast("⚠️ Observe first!")
 		return false
 	end
-	Brain.recalc(pl)
-	if pl.conf.seq < 25 then
-		Core.toast("⚠️ Confidence <25%. Observe more.")
+	if not Brain.gate(pl) then
+		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Observe more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
 	Core.destroy(C.model)

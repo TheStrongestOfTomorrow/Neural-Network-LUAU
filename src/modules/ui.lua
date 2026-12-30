@@ -13,6 +13,7 @@ local Observer = require(script.Parent.observer)
 local Clone = require(script.Parent.clone)
 local Ghost = require(script.Parent.ghost)
 local Perf = require(script.Parent.perf)
+local Optimize = require(script.Parent.optimize)
 
 local UI = {
 	visible = true,
@@ -298,6 +299,8 @@ function UI.showPage(name)
 		UI.renderBrains()
 	elseif name == "settings" then
 		UI.renderSettings()
+	elseif name == "tune" then
+		UI.renderTune()
 	end
 end
 
@@ -521,6 +524,137 @@ function UI.renderSettings()
 	UI.B.unload.Text = Brain.isActive() and ("⏏ Unload \"" .. Core.Brain.name .. "\"") or "⏏ Nothing loaded"
 end
 
+-- ============================================================
+-- Tune page: optimizer and fine-tuning (per brain)
+-- ============================================================
+
+local TUNE_STEPS = {
+	{ key = "lr", title = "Learning rate", step = 0.25, min = 0.25, max = 4, dec = 2 },
+	{ key = "minConf", title = "Min confidence to replay", step = 5, min = 0, max = 90, dec = 0 },
+	{ key = "maxSessions", title = "Max sessions kept", step = 10, min = 5, max = 500, dec = 0 },
+	{ key = "budget", title = "Replay action budget", step = 100, min = 50, max = 2000, dec = 0 },
+	{ key = "mentalCap", title = "Map cells cap", step = 500, min = 100, max = 10000, dec = 0 },
+	{ key = "minVisits", title = "Min visits to keep a cell", step = 1, min = 1, max = 10, dec = 0 },
+}
+UI.TUNE_STEPS = TUNE_STEPS
+
+local TUNE_HINT = "Standard uses everything. Effective replays a thinned session. MoE routes each replay to the expert that fits the goal. Compact merges map cells. Fine-tune cleans this brain with the values above."
+
+local function needBrain()
+	if Brain.isActive() then
+		return true
+	end
+	UI.toast("🧠 Load a brain first (Brains tab)")
+	return false
+end
+
+local function buildTune(page)
+	UI.L.method = label(page, "", 16, Theme.c.acc, 12, true)
+	UI.L.methodDesc = label(page, "", 40, Theme.c.dim, 10)
+	UI.B.method = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.acc)
+	track(UI.B.method.MouseButton1Click:Connect(UI.cycleMethod))
+
+	for _, def in ipairs(TUNE_STEPS) do
+		local row = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 28),
+			BackgroundTransparency = 1,
+			LayoutOrder = nextOrder(),
+		}, page)
+		new("TextLabel", {
+			Text = def.title,
+			Size = UDim2.new(0.5, 0, 1, 0),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.Gotham,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+		local minus = button(row, "−", UDim2.new(0, 28, 0, 24), Theme.c.brd)
+		minus.Position = UDim2.new(0.56, 0, 0, 2)
+		UI.tuneVals[def.key] = new("TextLabel", {
+			Position = UDim2.new(0.66, 0, 0, 2),
+			Size = UDim2.new(0.2, 0, 0, 24),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.GothamBold,
+			Text = "",
+		}, row)
+		local plus = button(row, "+", UDim2.new(0, 28, 0, 24), Theme.c.brd)
+		plus.Position = UDim2.new(0.86, 0, 0, 2)
+		track(minus.MouseButton1Click:Connect(function()
+			UI.stepTune(def, -1)
+		end))
+		track(plus.MouseButton1Click:Connect(function()
+			UI.stepTune(def, 1)
+		end))
+	end
+
+	UI.B.finetune = button(page, "🎛 Fine-tune brain now", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	track(UI.B.finetune.MouseButton1Click:Connect(UI.finetune))
+	UI.L.tuneNote = label(page, TUNE_HINT, 56, Theme.c.dim, 10)
+end
+
+function UI.renderTune()
+	if not UI.B.method then
+		return
+	end
+	local t = Brain.tune()
+	local info = Optimize.info(t.method)
+	UI.L.method.Text = "Optimizer: " .. info.name .. (Brain.isActive() and "" or "  (load a brain to change)")
+	UI.L.methodDesc.Text = info.desc
+	UI.B.method.Text = "🔁 Next optimizer"
+	for _, def in ipairs(TUNE_STEPS) do
+		UI.tuneVals[def.key].Text = string.format("%." .. def.dec .. "f", t[def.key])
+	end
+	if UI.lastFinetune and UI.lastFinetune.brain == Core.Brain.id then
+		UI.L.tuneNote.Text = UI.lastFinetune.text
+	else
+		UI.L.tuneNote.Text = TUNE_HINT
+	end
+end
+
+function UI.cycleMethod()
+	if not needBrain() then
+		return
+	end
+	Brain.setTune("method", Optimize.next(Brain.tune().method))
+	UI.toast("Optimizer: " .. Optimize.info(Brain.tune().method).name)
+	UI.renderTune()
+end
+
+function UI.stepTune(def, dir)
+	if not needBrain() then
+		return
+	end
+	local v = math.clamp(Brain.tune()[def.key] + dir * def.step, def.min, def.max)
+	if def.dec > 0 then
+		v = math.floor(v * 100 + 0.5) / 100
+	end
+	Brain.setTune(def.key, v)
+	UI.renderTune()
+end
+
+function UI.finetune()
+	if not needBrain() then
+		return
+	end
+	local r = Brain.finetune()
+	UI.lastFinetune = {
+		brain = Core.Brain.id,
+		text = string.format(
+			"Fine-tuned: removed %d session(s) and %d map cell(s). Kept %d session(s), %d cell(s).",
+			r.removedSessions,
+			r.removedCells,
+			r.keptSessions,
+			r.keptCells
+		),
+	}
+	UI.toast("🎛 Fine-tuned " .. Core.Brain.name)
+	UI.refresh()
+	UI.renderTune()
+end
+
 local function brainCard(parent, m, isActive)
 	local here = m.placeId == tostring(game.PlaceId)
 	local card = new("Frame", {
@@ -626,6 +760,7 @@ function UI.build()
 	UI.B = {}
 	UI.tabs = {}
 	UI.pages = {}
+	UI.tuneVals = {}
 	order = 0
 	Core.destroy(UI.screen)
 
@@ -708,13 +843,13 @@ function UI.build()
 		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 	}, f)
-	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "settings", "⚙ Settings" } }
+	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "tune", "🎛 Tune" }, { "settings", "⚙ Settings" } }
 	for i, def in ipairs(defs) do
 		local key = def[1]
 		local b = new("TextButton", {
 			Text = def[2],
-			Position = UDim2.new((i - 1) / 3, 4, 0, 0),
-			Size = UDim2.new(1 / 3, -8, 1, 0),
+			Position = UDim2.new((i - 1) / #defs, 4, 0, 0),
+			Size = UDim2.new(1 / #defs, -8, 1, 0),
 			BackgroundColor3 = Theme.c.panel,
 			TextColor3 = Theme.c.txt,
 			Font = Enum.Font.GothamBold,
@@ -741,6 +876,9 @@ function UI.build()
 	local brainsPage = pageFrame(container, "brains")
 	buildBrains(brainsPage)
 	UI.pages.brains = brainsPage
+	local tunePage = pageFrame(container, "tune")
+	buildTune(tunePage)
+	UI.pages.tune = tunePage
 	local settingsPage = pageFrame(container, "settings")
 	buildSettings(settingsPage)
 	UI.pages.settings = settingsPage
@@ -794,6 +932,9 @@ function UI.refresh()
 	B.pause.Text = AI.paused and "▶ Resume" or "⏸ Pause"
 	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
+	end
+	if UI.page == "tune" then
+		UI.renderTune()
 	end
 end
 

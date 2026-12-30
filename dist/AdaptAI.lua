@@ -31,6 +31,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local Core = __require("modules/core")
 local Learning = __require("modules/learning")
 local Perf = __require("modules/perf")
+local Optimize = __require("modules/optimize")
 
 local Brain = {}
 
@@ -38,7 +39,29 @@ local ROOT = "AdaptivityAI"
 local DIR = ROOT .. "/brains"
 local INDEX = ROOT .. "/index.json"
 local SETTINGS = ROOT .. "/settings.json"
-local MENTAL_CAP = 2000 -- max mental-map cells kept per brain
+-- Per-brain tuning. Every brain keeps its own values.
+local TUNE_DEFAULTS = {
+	method = "standard", -- standard | effective | moe | compact
+	lr = 1.0, -- learning rate: how fast confidence grows (0.25 .. 4)
+	minConf = 25, -- confidence needed before Clone / Ghost / Lend start
+	maxSessions = 50, -- newest sessions kept by fine-tune
+	budget = 400, -- actions per replay for the effective method
+	mentalCap = 2000, -- max mental-map cells kept
+	minVisits = 1, -- fine-tune drops map cells visited fewer times
+}
+
+local function copyTune(src)
+	local t = {}
+	for k, v in pairs(TUNE_DEFAULTS) do
+		t[k] = v
+	end
+	for k, v in pairs(src or {}) do
+		if TUNE_DEFAULTS[k] ~= nil then
+			t[k] = v
+		end
+	end
+	return t
+end
 local PID = tostring(game.PlaceId)
 
 -- ============================================================
@@ -114,6 +137,7 @@ local function newData()
 		known = {},
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
+		tune = copyTune(),
 		updated = os.time(),
 	}
 end
@@ -131,6 +155,7 @@ local function normalize(d)
 	d.conf.seq = d.conf.seq or 0
 	d.totalActions = d.totalActions or 0
 	d.updated = d.updated or os.time()
+	d.tune = copyTune(d.tune)
 	return d
 end
 
@@ -462,10 +487,11 @@ function Brain.recalc(pl)
 	end
 	pl.known = known
 	pl.totalActions = totalN
+	local lr = (pl.tune and pl.tune.lr) or 1
 	local sessions = math.max(1, #pl.sess)
-	pl.conf.move = Learning.confidence(moveN, sessions)
-	pl.conf.ui = Learning.confidence(uiN, sessions)
-	pl.conf.seq = Learning.confidence(totalN, sessions)
+	pl.conf.move = Learning.confidence(moveN, sessions, lr)
+	pl.conf.ui = Learning.confidence(uiN, sessions, lr)
+	pl.conf.seq = Learning.confidence(totalN, sessions, lr)
 	return pl.conf.seq
 end
 
@@ -486,18 +512,19 @@ end
 
 -- Drop single-visit cells until the map fits the cap.
 local function capMental(pl)
+	local cap = (pl.tune and pl.tune.mentalCap) or TUNE_DEFAULTS.mentalCap
 	local n = 0
 	for _ in pairs(pl.mental) do
 		n += 1
 	end
-	if n <= MENTAL_CAP then
+	if n <= cap then
 		return
 	end
 	for k, v in pairs(pl.mental) do
 		if (v.visits or 0) <= 1 then
 			pl.mental[k] = nil
 			n -= 1
-			if n <= MENTAL_CAP then
+			if n <= cap then
 				break
 			end
 		end
@@ -515,13 +542,14 @@ function Brain.save()
 	pl.updated = os.time()
 	B.updated = pl.updated
 	Brain.recalc(pl)
-	-- Low tokens: compact memory, keeping the richest sessions.
-	if T.cur < T.max * 0.2 then
+	-- Low tokens: trim only sessions above this brain's maxSessions, keeping the
+	-- richest ones. Never drops sessions while the brain is within its cap.
+	local limit = pl.tune.maxSessions
+	if T.cur < T.max * 0.2 and #pl.sess > limit then
 		table.sort(pl.sess, function(a, b)
 			return #(a.actions or {}) > #(b.actions or {})
 		end)
-		local keep = math.max(3, math.floor(#pl.sess * 0.7))
-		for i = #pl.sess, keep + 1, -1 do
+		for i = #pl.sess, limit + 1, -1 do
 			table.remove(pl.sess, i)
 		end
 		T.cur = math.min(T.max, T.cur + 50)
@@ -532,6 +560,85 @@ function Brain.save()
 	upsertMeta(B)
 	saveIndex()
 	return true
+end
+
+local function countKeys(t)
+	local n = 0
+	for _ in pairs(t) do
+		n += 1
+	end
+	return n
+end
+
+-- The active brain's tuning table.
+function Brain.tune()
+	return Core.Brain.data.tune
+end
+
+-- Set one tuning value and save. Unknown keys are rejected.
+function Brain.setTune(key, value)
+	if TUNE_DEFAULTS[key] == nil or not Brain.isActive() then
+		return false
+	end
+	Core.Brain.data.tune[key] = value
+	return Brain.save()
+end
+
+-- Confidence gate for Clone / Ghost / Lend, from this brain's minConf.
+function Brain.gate(pl)
+	pl = pl or Brain.ensurePlace()
+	Brain.recalc(pl)
+	return pl.conf.seq >= pl.tune.minConf
+end
+
+-- Fine-tune the active brain with its current settings: drop noisy sessions,
+-- keep the newest ones, prune weak map cells, compact (if chosen), then
+-- recompute every derived number. Returns a summary, or nil with no brain.
+function Brain.finetune()
+	if not Brain.isActive() then
+		return nil
+	end
+	local pl = Core.Brain.data
+	local t = pl.tune
+	local sessBefore, cellsBefore = #pl.sess, countKeys(pl.mental)
+
+	local kept = {}
+	for _, s in ipairs(pl.sess) do
+		if #(s.actions or {}) >= 3 then
+			table.insert(kept, s)
+		end
+	end
+	table.sort(kept, function(a, b)
+		return (a.id or 0) > (b.id or 0)
+	end)
+	local limit = t.maxSessions
+	if t.method == "compact" then
+		limit = math.min(limit, 25)
+	end
+	while #kept > limit do
+		table.remove(kept)
+	end
+	pl.sess = kept
+
+	if t.minVisits > 1 then
+		for k, m in pairs(pl.mental) do
+			if (m.visits or 0) < t.minVisits then
+				pl.mental[k] = nil
+			end
+		end
+	end
+	if t.method == "compact" then
+		Optimize.compactMental(pl, 32)
+	end
+	capMental(pl)
+	Brain.save() -- recalculates every derived number
+
+	return {
+		removedSessions = sessBefore - #pl.sess,
+		removedCells = cellsBefore - countKeys(pl.mental),
+		keptSessions = #pl.sess,
+		keptCells = countKeys(pl.mental),
+	}
 end
 
 return Brain
@@ -546,6 +653,7 @@ local Core = __require("modules/core")
 local Brain = __require("modules/brain")
 local Perf = __require("modules/perf")
 local Learning = __require("modules/learning")
+local Optimize = __require("modules/optimize")
 
 local C = {
 	active = false,
@@ -631,6 +739,7 @@ local function pickTarget(hrp)
 				+ (lm.tag == "safe" and 10 or 0)
 				+ (visits < 3 and 30 or 0)
 				+ Learning.spatialInfluence(dist, 80) * 20
+				+ Optimize.targetBonus(pl, lm)
 			if score > bestScore then
 				bestScore, best = score, pos
 			end
@@ -725,9 +834,8 @@ function C.start()
 		Core.toast("⚠️ Observe first!")
 		return false
 	end
-	Brain.recalc(pl)
-	if pl.conf.seq < 25 then
-		Core.toast("⚠️ Confidence <25%. Observe more.")
+	if not Brain.gate(pl) then
+		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Observe more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
 	Core.destroy(C.model)
@@ -1137,21 +1245,12 @@ __factories["modules/ghost"] = function()
 
 local Core = __require("modules/core")
 local Brain = __require("modules/brain")
+local Insight = __require("modules/insight")
+local Optimize = __require("modules/optimize")
 
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
 local MIN_CONF = 25
-
--- Longest recorded session is the most informative one to replay.
-local function bestSession(pl)
-	local best = nil
-	for _, s in ipairs(pl.sess) do
-		if not best or #s.actions > #best.actions then
-			best = s
-		end
-	end
-	return best
-end
 
 local function apply(a)
 	if not a.data then
@@ -1187,14 +1286,13 @@ function G.start(mode)
 		return false
 	end
 	local pl = Brain.ensurePlace()
-	local sess = bestSession(pl)
-	if not sess or #sess.actions == 0 then
-		Core.toast("⚠️ Train AI first")
+	if not Brain.gate(pl) then
+		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Train more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
-	Brain.recalc(pl)
-	if pl.conf.seq < MIN_CONF then
-		Core.toast("⚠️ Confidence <25%. Train more.")
+	local sess, expert = Optimize.selectSession(pl, Insight.goal)
+	if not sess or #sess.actions == 0 then
+		Core.toast(expert and ("⚠️ No " .. expert .. " actions learned yet") or "⚠️ Train AI first")
 		return false
 	end
 	local _, _, hum = Core.char()
@@ -1366,7 +1464,7 @@ end
 
 __factories["modules/learning"] = function()
 -- learning.lua
--- The quadratic learning math. Pure functions, no state, no Roblox calls.
+-- The learning math. Pure functions, no state, no Roblox calls.
 
 local Learning = {}
 
@@ -1380,9 +1478,11 @@ function Learning.spatialInfluence(dist, scale)
 	return 1 / (1 + (dist * dist) / (scale or 100))
 end
 
--- Confidence (0..100): accelerates with recorded actions, plus a per-session bonus.
-function Learning.confidence(actions, sessions)
-	local raw = actions * actions * 0.015 + sessions * 8
+-- Confidence (0..100): grows with recorded actions and sessions.
+-- `lr` is the brain's learning rate (1 = default; higher learns faster).
+function Learning.confidence(actions, sessions, lr)
+	local rate = lr or 1
+	local raw = actions * actions * 0.015 * rate + sessions * 8
 	return math.min(100, math.max(0, raw))
 end
 
@@ -1503,6 +1603,220 @@ function Observer.tick(dt)
 end
 
 return Observer
+end
+
+__factories["modules/optimize"] = function()
+-- optimize.lua
+-- Optimizers: how a brain uses its memory when it replays or picks a target.
+-- Each brain chooses one method (stored in brain.tune.method).
+--
+--   standard   use all memory as-is. Most accurate, most work.
+--   effective  replay the longest session thinned to an action budget.
+--              Less work per replay. Clone prefers well-visited places.
+--   moe        mixture of experts. Actions are split into three experts
+--              (movement, interact, explore). A gate picks the expert that
+--              fits the current goal, and only that expert's actions replay.
+--   compact    merge nearby map cells and keep only the newest sessions.
+--              Lowest memory use.
+--
+-- Pure functions over a brain's data table. No Roblox calls and no requires,
+-- so they are easy to test.
+
+local Optimize = {}
+
+Optimize.METHODS = {
+	{ id = "standard", name = "Standard", desc = "Uses all memory as-is. Most accurate, most work. No shortcuts." },
+	{
+		id = "effective",
+		name = "Effective params",
+		desc = "Replays the longest session, thinned to an action budget. Less work per replay. Clone prefers well-visited places.",
+	},
+	{
+		id = "moe",
+		name = "Mixture of experts",
+		desc = "Splits actions into movement, interact and explore experts. Each replay follows the expert that fits the current goal.",
+	},
+	{
+		id = "compact",
+		name = "Compact memory",
+		desc = "Merges nearby map cells and keeps only the newest sessions. Lowest memory use.",
+	},
+}
+
+-- Expert membership by action type. Order is fixed so ties resolve the same way.
+Optimize.EXPERT_ORDER = { "movement", "interact", "explore" }
+Optimize.EXPERTS = {
+	movement = { move = true, sprint = true, jump = true },
+	interact = { ui_click = true },
+	explore = { curious_move = true, crowd_move = true },
+}
+
+-- Which expert a goal asks for.
+local GOAL_EXPERT = {
+	explore = "explore",
+	escape = "movement",
+	interact = "interact",
+	combat = "movement",
+	idle = "explore",
+}
+
+function Optimize.info(id)
+	for _, m in ipairs(Optimize.METHODS) do
+		if m.id == id then
+			return m
+		end
+	end
+	return Optimize.METHODS[1]
+end
+
+-- The next method in the cycle (used by the Tune tab button).
+function Optimize.next(id)
+	for i, m in ipairs(Optimize.METHODS) do
+		if m.id == id then
+			return Optimize.METHODS[i % #Optimize.METHODS + 1].id
+		end
+	end
+	return Optimize.METHODS[1].id
+end
+
+function Optimize.expertOf(actType)
+	for _, name in ipairs(Optimize.EXPERT_ORDER) do
+		if Optimize.EXPERTS[name][actType] then
+			return name
+		end
+	end
+	return nil
+end
+
+-- Gate: each expert's share of memory, plus a bonus for the expert the goal
+-- asks for. Returns the winning expert and softmax weights (for display).
+function Optimize.gate(pl, goal)
+	local counts, total = {}, 0
+	for _, name in ipairs(Optimize.EXPERT_ORDER) do
+		counts[name] = 0
+	end
+	for _, s in ipairs(pl.sess) do
+		for _, a in ipairs(s.actions or {}) do
+			local e = Optimize.expertOf(a.type)
+			if e then
+				counts[e] = counts[e] + 1
+				total = total + 1
+			end
+		end
+	end
+	local want = GOAL_EXPERT[goal or "explore"] or "explore"
+	local scores, sum, best, bestScore = {}, 0, Optimize.EXPERT_ORDER[1], -math.huge
+	for _, name in ipairs(Optimize.EXPERT_ORDER) do
+		local share = total > 0 and counts[name] / total or 0
+		local s = share + (name == want and 0.5 or 0)
+		scores[name] = s
+		if s > bestScore then
+			best, bestScore = name, s
+		end
+	end
+	local weights = {}
+	for _, name in ipairs(Optimize.EXPERT_ORDER) do
+		weights[name] = math.exp(3 * scores[name])
+		sum = sum + weights[name]
+	end
+	for _, name in ipairs(Optimize.EXPERT_ORDER) do
+		weights[name] = weights[name] / sum
+	end
+	return best, weights
+end
+
+local function longest(sessions)
+	local best = nil
+	for _, s in ipairs(sessions) do
+		if not best or #(s.actions or {}) > #(best.actions or {}) then
+			best = s
+		end
+	end
+	return best
+end
+
+-- Pick what a replay should play. Returns the session (with `actions`) and,
+-- for moe, the expert that was chosen. Returns nil when there is nothing to play.
+function Optimize.selectSession(pl, goal)
+	local t = pl.tune or {}
+	local method = t.method or "standard"
+	if #pl.sess == 0 then
+		return nil
+	end
+
+	if method == "moe" then
+		local expert, weights = Optimize.gate(pl, goal)
+		local best, bestN = nil, -1
+		for _, s in ipairs(pl.sess) do
+			local n = 0
+			for _, a in ipairs(s.actions or {}) do
+				if Optimize.expertOf(a.type) == expert then
+					n = n + 1
+				end
+			end
+			if n > bestN then
+				best, bestN = s, n
+			end
+		end
+		if not best or bestN == 0 then
+			return nil, expert
+		end
+		local acts = {}
+		for _, a in ipairs(best.actions) do
+			if Optimize.expertOf(a.type) == expert then
+				table.insert(acts, a)
+			end
+		end
+		return { id = best.id, type = best.type, expert = expert, weights = weights, actions = acts }, expert
+	end
+
+	local best = longest(pl.sess)
+	if method == "effective" and best then
+		local budget = math.max(1, t.budget or 400)
+		local n = #best.actions
+		local stride = math.max(1, math.ceil(n / budget))
+		if stride > 1 then
+			local thin = {}
+			for i, a in ipairs(best.actions) do
+				if (i - 1) % stride == 0 then
+					table.insert(thin, a)
+				end
+			end
+			-- Timing is kept, so the thinned replay runs for the same duration.
+			return { id = best.id, type = best.type, actions = thin }
+		end
+	end
+	return best
+end
+
+-- Clone targeting: score adjustment for a map cell.
+function Optimize.targetBonus(pl, lm)
+	local method = pl.tune and pl.tune.method or "standard"
+	if method == "effective" and (lm.visits or 0) < 2 then
+		return -100
+	end
+	return 0
+end
+
+-- Merge map cells into coarser cells. Returns how many were merged away.
+function Optimize.compactMental(pl, cell)
+	local size = cell or 32
+	local merged, removed = {}, 0
+	for _, m in pairs(pl.mental) do
+		local key = tostring(math.floor(m.x / size)) .. ":" .. tostring(math.floor(m.z / size))
+		local g = merged[key]
+		if g then
+			g.visits = (g.visits or 1) + (m.visits or 1)
+			removed = removed + 1
+		else
+			merged[key] = { x = m.x, y = m.y, z = m.z, visits = m.visits or 1, tag = m.tag }
+		end
+	end
+	pl.mental = merged
+	return removed
+end
+
+return Optimize
 end
 
 __factories["modules/perf"] = function()
@@ -1791,6 +2105,7 @@ local Observer = __require("modules/observer")
 local Clone = __require("modules/clone")
 local Ghost = __require("modules/ghost")
 local Perf = __require("modules/perf")
+local Optimize = __require("modules/optimize")
 
 local UI = {
 	visible = true,
@@ -2076,6 +2391,8 @@ function UI.showPage(name)
 		UI.renderBrains()
 	elseif name == "settings" then
 		UI.renderSettings()
+	elseif name == "tune" then
+		UI.renderTune()
 	end
 end
 
@@ -2299,6 +2616,137 @@ function UI.renderSettings()
 	UI.B.unload.Text = Brain.isActive() and ("⏏ Unload \"" .. Core.Brain.name .. "\"") or "⏏ Nothing loaded"
 end
 
+-- ============================================================
+-- Tune page: optimizer and fine-tuning (per brain)
+-- ============================================================
+
+local TUNE_STEPS = {
+	{ key = "lr", title = "Learning rate", step = 0.25, min = 0.25, max = 4, dec = 2 },
+	{ key = "minConf", title = "Min confidence to replay", step = 5, min = 0, max = 90, dec = 0 },
+	{ key = "maxSessions", title = "Max sessions kept", step = 10, min = 5, max = 500, dec = 0 },
+	{ key = "budget", title = "Replay action budget", step = 100, min = 50, max = 2000, dec = 0 },
+	{ key = "mentalCap", title = "Map cells cap", step = 500, min = 100, max = 10000, dec = 0 },
+	{ key = "minVisits", title = "Min visits to keep a cell", step = 1, min = 1, max = 10, dec = 0 },
+}
+UI.TUNE_STEPS = TUNE_STEPS
+
+local TUNE_HINT = "Standard uses everything. Effective replays a thinned session. MoE routes each replay to the expert that fits the goal. Compact merges map cells. Fine-tune cleans this brain with the values above."
+
+local function needBrain()
+	if Brain.isActive() then
+		return true
+	end
+	UI.toast("🧠 Load a brain first (Brains tab)")
+	return false
+end
+
+local function buildTune(page)
+	UI.L.method = label(page, "", 16, Theme.c.acc, 12, true)
+	UI.L.methodDesc = label(page, "", 40, Theme.c.dim, 10)
+	UI.B.method = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.acc)
+	track(UI.B.method.MouseButton1Click:Connect(UI.cycleMethod))
+
+	for _, def in ipairs(TUNE_STEPS) do
+		local row = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 28),
+			BackgroundTransparency = 1,
+			LayoutOrder = nextOrder(),
+		}, page)
+		new("TextLabel", {
+			Text = def.title,
+			Size = UDim2.new(0.5, 0, 1, 0),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.Gotham,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+		local minus = button(row, "−", UDim2.new(0, 28, 0, 24), Theme.c.brd)
+		minus.Position = UDim2.new(0.56, 0, 0, 2)
+		UI.tuneVals[def.key] = new("TextLabel", {
+			Position = UDim2.new(0.66, 0, 0, 2),
+			Size = UDim2.new(0.2, 0, 0, 24),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.GothamBold,
+			Text = "",
+		}, row)
+		local plus = button(row, "+", UDim2.new(0, 28, 0, 24), Theme.c.brd)
+		plus.Position = UDim2.new(0.86, 0, 0, 2)
+		track(minus.MouseButton1Click:Connect(function()
+			UI.stepTune(def, -1)
+		end))
+		track(plus.MouseButton1Click:Connect(function()
+			UI.stepTune(def, 1)
+		end))
+	end
+
+	UI.B.finetune = button(page, "🎛 Fine-tune brain now", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	track(UI.B.finetune.MouseButton1Click:Connect(UI.finetune))
+	UI.L.tuneNote = label(page, TUNE_HINT, 56, Theme.c.dim, 10)
+end
+
+function UI.renderTune()
+	if not UI.B.method then
+		return
+	end
+	local t = Brain.tune()
+	local info = Optimize.info(t.method)
+	UI.L.method.Text = "Optimizer: " .. info.name .. (Brain.isActive() and "" or "  (load a brain to change)")
+	UI.L.methodDesc.Text = info.desc
+	UI.B.method.Text = "🔁 Next optimizer"
+	for _, def in ipairs(TUNE_STEPS) do
+		UI.tuneVals[def.key].Text = string.format("%." .. def.dec .. "f", t[def.key])
+	end
+	if UI.lastFinetune and UI.lastFinetune.brain == Core.Brain.id then
+		UI.L.tuneNote.Text = UI.lastFinetune.text
+	else
+		UI.L.tuneNote.Text = TUNE_HINT
+	end
+end
+
+function UI.cycleMethod()
+	if not needBrain() then
+		return
+	end
+	Brain.setTune("method", Optimize.next(Brain.tune().method))
+	UI.toast("Optimizer: " .. Optimize.info(Brain.tune().method).name)
+	UI.renderTune()
+end
+
+function UI.stepTune(def, dir)
+	if not needBrain() then
+		return
+	end
+	local v = math.clamp(Brain.tune()[def.key] + dir * def.step, def.min, def.max)
+	if def.dec > 0 then
+		v = math.floor(v * 100 + 0.5) / 100
+	end
+	Brain.setTune(def.key, v)
+	UI.renderTune()
+end
+
+function UI.finetune()
+	if not needBrain() then
+		return
+	end
+	local r = Brain.finetune()
+	UI.lastFinetune = {
+		brain = Core.Brain.id,
+		text = string.format(
+			"Fine-tuned: removed %d session(s) and %d map cell(s). Kept %d session(s), %d cell(s).",
+			r.removedSessions,
+			r.removedCells,
+			r.keptSessions,
+			r.keptCells
+		),
+	}
+	UI.toast("🎛 Fine-tuned " .. Core.Brain.name)
+	UI.refresh()
+	UI.renderTune()
+end
+
 local function brainCard(parent, m, isActive)
 	local here = m.placeId == tostring(game.PlaceId)
 	local card = new("Frame", {
@@ -2404,6 +2852,7 @@ function UI.build()
 	UI.B = {}
 	UI.tabs = {}
 	UI.pages = {}
+	UI.tuneVals = {}
 	order = 0
 	Core.destroy(UI.screen)
 
@@ -2486,13 +2935,13 @@ function UI.build()
 		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 	}, f)
-	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "settings", "⚙ Settings" } }
+	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "tune", "🎛 Tune" }, { "settings", "⚙ Settings" } }
 	for i, def in ipairs(defs) do
 		local key = def[1]
 		local b = new("TextButton", {
 			Text = def[2],
-			Position = UDim2.new((i - 1) / 3, 4, 0, 0),
-			Size = UDim2.new(1 / 3, -8, 1, 0),
+			Position = UDim2.new((i - 1) / #defs, 4, 0, 0),
+			Size = UDim2.new(1 / #defs, -8, 1, 0),
 			BackgroundColor3 = Theme.c.panel,
 			TextColor3 = Theme.c.txt,
 			Font = Enum.Font.GothamBold,
@@ -2519,6 +2968,9 @@ function UI.build()
 	local brainsPage = pageFrame(container, "brains")
 	buildBrains(brainsPage)
 	UI.pages.brains = brainsPage
+	local tunePage = pageFrame(container, "tune")
+	buildTune(tunePage)
+	UI.pages.tune = tunePage
 	local settingsPage = pageFrame(container, "settings")
 	buildSettings(settingsPage)
 	UI.pages.settings = settingsPage
@@ -2573,6 +3025,9 @@ function UI.refresh()
 	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
 	end
+	if UI.page == "tune" then
+		UI.renderTune()
+	end
 end
 
 -- Route all toasts through the GUI once it exists.
@@ -2616,6 +3071,7 @@ local function init()
 	local imported = Brain.init()
 	Perf.profile()
 	Core.Tokens.max = Core.Settings.tokens
+	Core.Tokens.cur = Core.Tokens.max -- start each session with a full token budget
 	UI.build()
 	Commands.bind()
 	task.wait(0.4)

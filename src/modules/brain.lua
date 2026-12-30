@@ -14,6 +14,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local Core = require(script.Parent.core)
 local Learning = require(script.Parent.learning)
 local Perf = require(script.Parent.perf)
+local Optimize = require(script.Parent.optimize)
 
 local Brain = {}
 
@@ -21,7 +22,29 @@ local ROOT = "AdaptivityAI"
 local DIR = ROOT .. "/brains"
 local INDEX = ROOT .. "/index.json"
 local SETTINGS = ROOT .. "/settings.json"
-local MENTAL_CAP = 2000 -- max mental-map cells kept per brain
+-- Per-brain tuning. Every brain keeps its own values.
+local TUNE_DEFAULTS = {
+	method = "standard", -- standard | effective | moe | compact
+	lr = 1.0, -- learning rate: how fast confidence grows (0.25 .. 4)
+	minConf = 25, -- confidence needed before Clone / Ghost / Lend start
+	maxSessions = 50, -- newest sessions kept by fine-tune
+	budget = 400, -- actions per replay for the effective method
+	mentalCap = 2000, -- max mental-map cells kept
+	minVisits = 1, -- fine-tune drops map cells visited fewer times
+}
+
+local function copyTune(src)
+	local t = {}
+	for k, v in pairs(TUNE_DEFAULTS) do
+		t[k] = v
+	end
+	for k, v in pairs(src or {}) do
+		if TUNE_DEFAULTS[k] ~= nil then
+			t[k] = v
+		end
+	end
+	return t
+end
 local PID = tostring(game.PlaceId)
 
 -- ============================================================
@@ -97,6 +120,7 @@ local function newData()
 		known = {},
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
+		tune = copyTune(),
 		updated = os.time(),
 	}
 end
@@ -114,6 +138,7 @@ local function normalize(d)
 	d.conf.seq = d.conf.seq or 0
 	d.totalActions = d.totalActions or 0
 	d.updated = d.updated or os.time()
+	d.tune = copyTune(d.tune)
 	return d
 end
 
@@ -445,10 +470,11 @@ function Brain.recalc(pl)
 	end
 	pl.known = known
 	pl.totalActions = totalN
+	local lr = (pl.tune and pl.tune.lr) or 1
 	local sessions = math.max(1, #pl.sess)
-	pl.conf.move = Learning.confidence(moveN, sessions)
-	pl.conf.ui = Learning.confidence(uiN, sessions)
-	pl.conf.seq = Learning.confidence(totalN, sessions)
+	pl.conf.move = Learning.confidence(moveN, sessions, lr)
+	pl.conf.ui = Learning.confidence(uiN, sessions, lr)
+	pl.conf.seq = Learning.confidence(totalN, sessions, lr)
 	return pl.conf.seq
 end
 
@@ -469,18 +495,19 @@ end
 
 -- Drop single-visit cells until the map fits the cap.
 local function capMental(pl)
+	local cap = (pl.tune and pl.tune.mentalCap) or TUNE_DEFAULTS.mentalCap
 	local n = 0
 	for _ in pairs(pl.mental) do
 		n += 1
 	end
-	if n <= MENTAL_CAP then
+	if n <= cap then
 		return
 	end
 	for k, v in pairs(pl.mental) do
 		if (v.visits or 0) <= 1 then
 			pl.mental[k] = nil
 			n -= 1
-			if n <= MENTAL_CAP then
+			if n <= cap then
 				break
 			end
 		end
@@ -498,13 +525,14 @@ function Brain.save()
 	pl.updated = os.time()
 	B.updated = pl.updated
 	Brain.recalc(pl)
-	-- Low tokens: compact memory, keeping the richest sessions.
-	if T.cur < T.max * 0.2 then
+	-- Low tokens: trim only sessions above this brain's maxSessions, keeping the
+	-- richest ones. Never drops sessions while the brain is within its cap.
+	local limit = pl.tune.maxSessions
+	if T.cur < T.max * 0.2 and #pl.sess > limit then
 		table.sort(pl.sess, function(a, b)
 			return #(a.actions or {}) > #(b.actions or {})
 		end)
-		local keep = math.max(3, math.floor(#pl.sess * 0.7))
-		for i = #pl.sess, keep + 1, -1 do
+		for i = #pl.sess, limit + 1, -1 do
 			table.remove(pl.sess, i)
 		end
 		T.cur = math.min(T.max, T.cur + 50)
@@ -515,6 +543,85 @@ function Brain.save()
 	upsertMeta(B)
 	saveIndex()
 	return true
+end
+
+local function countKeys(t)
+	local n = 0
+	for _ in pairs(t) do
+		n += 1
+	end
+	return n
+end
+
+-- The active brain's tuning table.
+function Brain.tune()
+	return Core.Brain.data.tune
+end
+
+-- Set one tuning value and save. Unknown keys are rejected.
+function Brain.setTune(key, value)
+	if TUNE_DEFAULTS[key] == nil or not Brain.isActive() then
+		return false
+	end
+	Core.Brain.data.tune[key] = value
+	return Brain.save()
+end
+
+-- Confidence gate for Clone / Ghost / Lend, from this brain's minConf.
+function Brain.gate(pl)
+	pl = pl or Brain.ensurePlace()
+	Brain.recalc(pl)
+	return pl.conf.seq >= pl.tune.minConf
+end
+
+-- Fine-tune the active brain with its current settings: drop noisy sessions,
+-- keep the newest ones, prune weak map cells, compact (if chosen), then
+-- recompute every derived number. Returns a summary, or nil with no brain.
+function Brain.finetune()
+	if not Brain.isActive() then
+		return nil
+	end
+	local pl = Core.Brain.data
+	local t = pl.tune
+	local sessBefore, cellsBefore = #pl.sess, countKeys(pl.mental)
+
+	local kept = {}
+	for _, s in ipairs(pl.sess) do
+		if #(s.actions or {}) >= 3 then
+			table.insert(kept, s)
+		end
+	end
+	table.sort(kept, function(a, b)
+		return (a.id or 0) > (b.id or 0)
+	end)
+	local limit = t.maxSessions
+	if t.method == "compact" then
+		limit = math.min(limit, 25)
+	end
+	while #kept > limit do
+		table.remove(kept)
+	end
+	pl.sess = kept
+
+	if t.minVisits > 1 then
+		for k, m in pairs(pl.mental) do
+			if (m.visits or 0) < t.minVisits then
+				pl.mental[k] = nil
+			end
+		end
+	end
+	if t.method == "compact" then
+		Optimize.compactMental(pl, 32)
+	end
+	capMental(pl)
+	Brain.save() -- recalculates every derived number
+
+	return {
+		removedSessions = sessBefore - #pl.sess,
+		removedCells = cellsBefore - countKeys(pl.mental),
+		keptSessions = #pl.sess,
+		keptCells = countKeys(pl.mental),
+	}
 end
 
 return Brain

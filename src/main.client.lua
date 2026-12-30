@@ -32,6 +32,7 @@ local function init()
 	local imported = Brain.init()
 	Perf.profile()
 	Core.Tokens.max = Core.Settings.tokens
+	Core.Tokens.cur = Core.Tokens.max -- start each session with a full token budget
 	UI.build()
 	Commands.bind()
 	task.wait(0.4)

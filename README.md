@@ -11,6 +11,7 @@ patterns per place, and replays what it learned once confidence is high enough.
 
 Every game can have **many brains**. Each brain is one saved memory, and every brain is kept until you delete it.
 
+- **🎛 Tune tab (per brain):** pick an optimizer (Standard, Effective params, Mixture of experts, Compact memory), set learning rate, min confidence, max sessions, replay budget, map-cell cap, and min visits. **Fine-tune** cleans the active brain with those values. Each brain keeps its own settings.
 - **🧠 Brains tab:** lists every saved brain with its game name, sessions, actions, confidence, and date. This game's brains are listed first. Tap **Load** to switch, **New brain** to start a fresh one for the current game, **Delete** (tap twice) to remove one.
 - **Nothing loads automatically.** On startup you pick a brain. Learning, Clone, and Ghost/Lend only run while a brain is loaded.
 - **Switching saves** the brain you leave, so no memory is lost.
@@ -38,14 +39,17 @@ src/modules/clone.lua      curious clone: explores known places, learns crowd mo
 src/modules/ghost.lua      confidence-gated replay: ghost body or Lend (your character)
 src/modules/sense.lua      raycast vision, workspace scanner, trigger learner
 src/modules/theme.lua      light / dark palettes
-src/modules/ui.lua         tabbed panel: Home, Brains, Settings (draggable, resizable)
+src/modules/ui.lua         tabbed panel: Home, Brains, Tune, Settings (draggable, resizable)
+src/modules/optimize.lua   optimizers: Standard, Effective params, Mixture of experts, Compact memory
 src/modules/commands.lua   hotkeys, /adapt chat commands, UI-click learning
 ```
 
 ## Build
 
 ```bash
-python tools/bundle.py          # writes executor/AdaptivityAI.lua (single file)
+python tools/bundle.py          # writes dist/AdaptAI.lua (single file, loadstring-ready)
+python tools/bundle.py --check  # fails if dist/AdaptAI.lua is stale
+python tools/verify_loadstring.py  # fails if the bundle needs require() or script.Parent
 python tools/bundle.py --check  # fails if the bundle is stale
 python -m unittest discover -s tests -v   # bundler tests + Lua runtime tests
 ```
@@ -53,7 +57,15 @@ python -m unittest discover -s tests -v   # bundler tests + Lua runtime tests
 The runtime tests run the bundled script in a real Lua runtime with Roblox APIs
 stubbed (`tests/runtime/`). They need `pip install lupa` and are skipped without it.
 
-Run `executor/AdaptivityAI.lua` in your executor. Edit `src/` only; the bundle is generated.
+Run it in your executor with:
+
+```lua
+loadstring(game:HttpGet("<raw URL to dist/AdaptAI.lua>"))()
+```
+
+Or paste the contents of `dist/AdaptAI.lua`. Edit `src/` only; the bundle is generated and CI publishes it as the `AdaptAI` artifact.
+
+Note: the script is offline. The `HttpGet` line above only downloads the file; the script itself makes no HTTP requests.
 
 ## Controls
 
@@ -75,4 +87,4 @@ Run `executor/AdaptivityAI.lua` in your executor. Edit `src/` only; the bundle i
 ## Status
 
 Phase 1 (learning core + brain manager) is modular and tested. The talking/chat layer is the next phase.
-The `ChatMind/` folder and `ChatMind (1).lua` are older, unused scripts kept for reference.
+The `ChatMind/` folder and `ChatMind (1).lua` are older, unused scripts kept for reference. The ChatMind talking-bot modules have been replaced by the Adaptivity modules.

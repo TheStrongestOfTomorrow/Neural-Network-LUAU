@@ -93,6 +93,9 @@ class RuntimeTests(unittest.TestCase):
     def test_brain_lifecycle(self):
         self.run_scenario("brain_scenarios.lua")
 
+    def test_tuning_and_optimizers(self):
+        self.run_scenario("tune_scenarios.lua")
+
     def test_legacy_import(self):
         legacy = (RUNTIME / "legacy_fixture.json").read_text(encoding="utf-8")
         self.run_scenario("legacy_scenarios.lua", seed={"AdaptivityAI/brain_111.json": legacy})

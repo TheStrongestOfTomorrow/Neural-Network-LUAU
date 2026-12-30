@@ -6,21 +6,12 @@
 
 local Core = require(script.Parent.core)
 local Brain = require(script.Parent.brain)
+local Insight = require(script.Parent.insight)
+local Optimize = require(script.Parent.optimize)
 
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
 local MIN_CONF = 25
-
--- Longest recorded session is the most informative one to replay.
-local function bestSession(pl)
-	local best = nil
-	for _, s in ipairs(pl.sess) do
-		if not best or #s.actions > #best.actions then
-			best = s
-		end
-	end
-	return best
-end
 
 local function apply(a)
 	if not a.data then
@@ -56,14 +47,13 @@ function G.start(mode)
 		return false
 	end
 	local pl = Brain.ensurePlace()
-	local sess = bestSession(pl)
-	if not sess or #sess.actions == 0 then
-		Core.toast("⚠️ Train AI first")
+	if not Brain.gate(pl) then
+		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Train more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
-	Brain.recalc(pl)
-	if pl.conf.seq < MIN_CONF then
-		Core.toast("⚠️ Confidence <25%. Train more.")
+	local sess, expert = Optimize.selectSession(pl, Insight.goal)
+	if not sess or #sess.actions == 0 then
+		Core.toast(expert and ("⚠️ No " .. expert .. " actions learned yet") or "⚠️ Train AI first")
 		return false
 	end
 	local _, _, hum = Core.char()
