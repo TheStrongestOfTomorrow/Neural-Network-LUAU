@@ -203,4 +203,176 @@ function Core.Exec.delete(path)
 	end
 end
 
+-- ============================================================
+-- GUI buttons: find, identify, and press any button the game shows.
+-- A button is identified by its path from PlayerGui ("Shop/Main/Buy"),
+-- so the same button can be found again in a later session.
+-- ============================================================
+
+local OWN_GUI = "AdaptivityAIGUI"
+
+-- True when the instance sits inside this script's own panel.
+function Core.isOwnGui(inst)
+	local cur = inst
+	while cur do
+		if cur.Name == OWN_GUI then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+-- "Shop/Main/Buy" from PlayerGui down to the instance.
+function Core.instPath(inst)
+	local parts = {}
+	local cur = inst
+	while cur and cur ~= Core.PlayerGui do
+		table.insert(parts, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return table.concat(parts, "/")
+end
+
+-- The button at the path, or nil. Only buttons are returned.
+function Core.findButton(path)
+	if type(path) ~= "string" or path == "" then
+		return nil
+	end
+	local cur = Core.PlayerGui
+	for seg in string.gmatch(path, "[^/]+") do
+		cur = cur and cur:FindFirstChild(seg)
+	end
+	if cur and (cur:IsA("TextButton") or cur:IsA("ImageButton")) then
+		return cur
+	end
+	return nil
+end
+
+-- The topmost visible game button under a screen point, ignoring this panel.
+function Core.guiButtonAt(x, y)
+	local ok, list = pcall(function()
+		return Core.PlayerGui:GetGuiObjectsAtPosition(x, y)
+	end)
+	if not ok or type(list) ~= "table" then
+		return nil
+	end
+	for _, g in ipairs(list) do
+		if (g:IsA("TextButton") or g:IsA("ImageButton")) and g.Visible and not Core.isOwnGui(g) then
+			return g
+		end
+	end
+	return nil
+end
+
+-- Press a button the way a player would. Prefers the executor's firesignal,
+-- which runs the game's own click handlers. Falls back to a real mouse click
+-- at the button's centre when firesignal is not available.
+function Core.pressButton(btn)
+	if not btn then
+		return false
+	end
+	if type(firesignal) == "function" then
+		local fired = false
+		for _, name in ipairs({ "MouseButton1Click", "Activated" }) do
+			local ok, sig = pcall(function()
+				return btn[name]
+			end)
+			if ok and sig and pcall(firesignal, sig) then
+				fired = true
+			end
+		end
+		if fired then
+			return true
+		end
+	end
+	local ok = pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
+		local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
+		vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
+		task.spawn(function()
+			task.wait(0.05)
+			vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
+		end)
+	end)
+	return ok
+end
+
+-- Snapshot of what the player can see: path -> text ("" for non-text objects).
+-- Capped so one snapshot stays cheap even in very large UIs.
+function Core.guiSnapshot()
+	local snap, n = {}, 0
+	local ok, list = pcall(function()
+		return Core.PlayerGui:GetDescendants()
+	end)
+	if not ok or type(list) ~= "table" then
+		return snap
+	end
+	for _, g in ipairs(list) do
+		if n >= 400 then
+			break
+		end
+		if g:IsA("GuiObject") and g.Visible and not Core.isOwnGui(g) then
+			n += 1
+			local text = ""
+			if g:IsA("TextLabel") or g:IsA("TextButton") then
+				text = g.Text or ""
+			end
+			snap[Core.instPath(g)] = text
+		end
+	end
+	return snap
+end
+
+-- What changed between two snapshots: panels that opened or closed, and text that changed.
+function Core.guiDiff(before, after)
+	local d = { opened = {}, closed = {}, changed = {} }
+	for p, t in pairs(after) do
+		local was = before[p]
+		if was == nil then
+			table.insert(d.opened, p)
+		elseif was ~= t and t ~= "" then
+			table.insert(d.changed, p .. " -> " .. t)
+		end
+	end
+	for p in pairs(before) do
+		if after[p] == nil then
+			table.insert(d.closed, p)
+		end
+	end
+	table.sort(d.opened)
+	table.sort(d.closed)
+	table.sort(d.changed)
+	return d
+end
+
+-- Numeric leaderstats (coins, XP, ...): name -> value. Most games show progress here.
+function Core.statSnapshot()
+	local out = {}
+	local ls = Core.LocalPlayer:FindFirstChild("leaderstats")
+	if not ls then
+		return out
+	end
+	for _, v in ipairs(ls:GetChildren()) do
+		if v:IsA("IntValue") or v:IsA("NumberValue") then
+			out[v.Name] = v.Value
+		end
+	end
+	return out
+end
+
+-- Press and release a keyboard key. Uses the executor's VirtualInputManager.
+function Core.pressKey(name)
+	return pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		local code = Enum.KeyCode[name]
+		vim:SendKeyEvent(true, code, false, game)
+		task.spawn(function()
+			task.wait(0.05)
+			vim:SendKeyEvent(false, code, false, game)
+		end)
+	end)
+end
+
 return Core
