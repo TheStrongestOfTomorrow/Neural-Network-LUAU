@@ -60,12 +60,12 @@ stubbed (`tests/runtime/`). They need `pip install lupa` and are skipped without
 Run it in your executor with:
 
 ```lua
-loadstring(game:HttpGet("<raw URL to dist/AdaptAI.lua>"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/TheStrongestOfTomorrow/Neural-Network-LUAU/arena/b4beafc2-neural-network-luau/dist/AdaptAI.lua"))()
 ```
 
 Or paste the contents of `dist/AdaptAI.lua`. Edit `src/` only; the bundle is generated and CI publishes it as the `AdaptAI` artifact.
 
-Note: the script is offline. The `HttpGet` line above only downloads the file; the script itself makes no HTTP requests.
+Note: the `HttpGet` line only downloads the file. Once it runs, the script is offline and makes no HTTP requests. The URL points at this branch until the change is merged; after that, use the `main` path.
 
 ## Controls
 
