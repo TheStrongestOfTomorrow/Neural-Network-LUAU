@@ -40,13 +40,21 @@ jobs:
       - name: Run unit and runtime tests
         run: python -m unittest discover -s tests -v
 
-      - name: Check committed dist/AdaptAI.lua matches src/ (fails if stale)
-        run: python tools/bundle.py --check
+      - name: Build dist/AdaptAI.lua from src/ (main.client.lua + modules/*.lua)
+        run: python tools/bundle.py
+
+      - name: Fail if committed dist/AdaptAI.lua differs from the fresh build
+        run: |
+          if ! git diff --quiet -- dist/AdaptAI.lua; then
+            echo "dist/AdaptAI.lua is stale. Run python tools/bundle.py locally and commit it."
+            git diff --stat -- dist/AdaptAI.lua
+            exit 1
+          fi
 
       - name: Check bundle is loadstring-safe
         run: python tools/verify_loadstring.py dist/AdaptAI.lua
 
-      - name: Upload dist/AdaptAI.lua
+      - name: Upload freshly built dist/AdaptAI.lua
         uses: actions/upload-artifact@v4
         with:
           name: AdaptAI
