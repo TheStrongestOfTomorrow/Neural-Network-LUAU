@@ -1,0 +1,944 @@
+-- ui.lua
+-- Panel with three tabs:
+--   Home      live status, bars, and the main controls
+--   Brains    every saved brain, with the game it belongs to; load / new / delete
+--   Settings  theme, token cap, keybinds, unload
+-- Draggable, resizable, light and dark. Rebuilt on theme change.
+
+local Core = require(script.Parent.core)
+local Theme = require(script.Parent.theme)
+local Brain = require(script.Parent.brain)
+local Insight = require(script.Parent.insight)
+local Observer = require(script.Parent.observer)
+local Clone = require(script.Parent.clone)
+local Ghost = require(script.Parent.ghost)
+local Perf = require(script.Parent.perf)
+local Optimize = require(script.Parent.optimize)
+
+local UI = {
+	visible = true,
+	page = "home",
+	screen = nil,
+	frame = nil,
+	mini = nil,
+	subtitle = nil,
+	tabs = {},
+	pages = {},
+	L = {},
+	B = {},
+	bars = {},
+	conns = {},
+	toasts = {},
+	holder = nil,
+	pending = nil,
+}
+
+local T = Core.Tokens
+local AI = Core.AI
+local order = 0
+
+local function nextOrder()
+	order += 1
+	return order
+end
+
+-- ============================================================
+-- Small helpers
+-- ============================================================
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function corner(parent, r)
+	return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, parent)
+end
+
+local function track(conn)
+	table.insert(UI.conns, conn)
+	return conn
+end
+
+local function button(parent, text, size, color)
+	local b = new("TextButton", {
+		Text = text,
+		Size = size or UDim2.new(1, 0, 0, 28),
+		BackgroundColor3 = color or Theme.c.acc,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+	}, parent)
+	corner(b, 6)
+	return b
+end
+
+local function label(parent, text, h, color, size, bold)
+	return new("TextLabel", {
+		Text = text,
+		Size = UDim2.new(1, 0, 0, h),
+		BackgroundTransparency = 1,
+		TextColor3 = color or Theme.c.txt,
+		TextSize = size or 11,
+		Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextWrapped = true,
+		LayoutOrder = nextOrder(),
+	}, parent)
+end
+
+local function pageFrame(parent, name)
+	local sf = new("ScrollingFrame", {
+		Name = name,
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 4,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		Visible = false,
+	}, parent)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+	new("UIPadding", {
+		PaddingLeft = UDim.new(0, 8),
+		PaddingRight = UDim.new(0, 8),
+		PaddingTop = UDim.new(0, 6),
+		PaddingBottom = UDim.new(0, 8),
+	}, sf)
+	return sf
+end
+
+local function isPress(i)
+	return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+end
+
+local function isMove(i)
+	return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch
+end
+
+local function draggable(handle, target)
+	local active, startInput, startPos = false, nil, nil
+	track(handle.InputBegan:Connect(function(i)
+		if isPress(i) then
+			active = true
+			startInput = i.Position
+			startPos = target.Position
+		end
+	end))
+	track(handle.InputEnded:Connect(function(i)
+		if isPress(i) then
+			active = false
+		end
+	end))
+	track(Core.UserInput.InputChanged:Connect(function(i)
+		if not active or not isMove(i) then
+			return
+		end
+		local d = i.Position - startInput
+		target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end))
+end
+
+local function resizable(handle, target)
+	local active, startInput, startSize = false, nil, nil
+	track(handle.InputBegan:Connect(function(i)
+		if isPress(i) then
+			active = true
+			startInput = i.Position
+			startSize = target.AbsoluteSize
+		end
+	end))
+	track(handle.InputEnded:Connect(function(i)
+		if isPress(i) then
+			active = false
+		end
+	end))
+	track(Core.UserInput.InputChanged:Connect(function(i)
+		if not active or not isMove(i) then
+			return
+		end
+		local d = i.Position - startInput
+		local w = math.clamp(startSize.X + d.X, 380, 640)
+		local h = math.clamp(startSize.Y + d.Y, 300, 560)
+		target.Size = UDim2.new(0, w, 0, h)
+	end))
+end
+
+-- A labelled horizontal bar that fills from 0 to 100.
+local function barRow(page, key, title, color)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("TextLabel", {
+		Text = title,
+		Size = UDim2.new(0.24, 0, 1, 0),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.dim,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+	local bg = new("Frame", {
+		Position = UDim2.new(0.26, 0, 0.2, 0),
+		Size = UDim2.new(0.48, 0, 0.6, 0),
+		BackgroundColor3 = Theme.c.brd,
+		BorderSizePixel = 0,
+	}, row)
+	corner(bg, 4)
+	local fill = new("Frame", {
+		Size = UDim2.new(0, 0, 1, 0),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+	}, bg)
+	corner(fill, 4)
+	local txt = new("TextLabel", {
+		Position = UDim2.new(0.76, 0, 0, 0),
+		Size = UDim2.new(0.24, 0, 1, 0),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.txt,
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Text = "0%",
+	}, row)
+	UI.bars[key] = { fill = fill, txt = txt }
+end
+
+local function setBar(key, pct, text)
+	local b = UI.bars[key]
+	if not b then
+		return
+	end
+	local p = math.clamp(pct, 0, 100)
+	b.fill.Size = UDim2.new(p / 100, 0, 1, 0)
+	b.txt.Text = text or (math.floor(p) .. "%")
+end
+
+local function modeColor(mode, active)
+	if not active then
+		return Theme.c.dim
+	end
+	if mode == "observing" then
+		return Theme.c.ok
+	end
+	if mode == "ghost" or mode == "lend" then
+		return Theme.c.acc
+	end
+	if mode == "clone" or mode == "curious_clone" then
+		return Theme.c.warn
+	end
+	return Theme.c.txt
+end
+
+-- ============================================================
+-- Toasts (stacked, never overlapping)
+-- ============================================================
+
+function UI.toast(msg)
+	if not UI.screen then
+		print("[AdaptivityAI] " .. tostring(msg))
+		return
+	end
+	local t = new("TextLabel", {
+		Text = tostring(msg),
+		Size = UDim2.new(0, 330, 0, 26),
+		Position = UDim2.new(0.5, -165, 0, 52 + #UI.toasts * 30),
+		BackgroundColor3 = Theme.c.panel,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		ZIndex = 90,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, UI.screen)
+	corner(t, 6)
+	table.insert(UI.toasts, t)
+	task.delay(2.4, function()
+		for i, v in ipairs(UI.toasts) do
+			if v == t then
+				table.remove(UI.toasts, i)
+				break
+			end
+		end
+		Core.destroy(t)
+		for i, v in ipairs(UI.toasts) do
+			v.Position = UDim2.new(0.5, -165, 0, 52 + (i - 1) * 30)
+		end
+	end)
+end
+
+function UI.toggle()
+	UI.visible = not UI.visible
+	if UI.frame then
+		UI.frame.Visible = UI.visible
+	end
+	if UI.mini then
+		UI.mini.Visible = not UI.visible
+	end
+end
+
+function UI.showPage(name)
+	UI.page = name
+	for k, p in pairs(UI.pages) do
+		p.Visible = (k == name)
+	end
+	for k, t in pairs(UI.tabs) do
+		t.BackgroundColor3 = (k == name) and Theme.c.acc or Theme.c.panel
+		t.TextColor3 = (k == name) and Color3.new(1, 1, 1) or Theme.c.txt
+	end
+	if name == "brains" then
+		UI.renderBrains()
+	elseif name == "settings" then
+		UI.renderSettings()
+	elseif name == "tune" then
+		UI.renderTune()
+	end
+end
+
+-- ============================================================
+-- Learning control (shared by every brain action)
+-- ============================================================
+
+function UI.stopLearning()
+	Observer.stop()
+	Clone.stop()
+	Ghost.stop()
+end
+
+function UI.load(id)
+	UI.stopLearning()
+	local ok, err = Brain.activate(id)
+	if ok then
+		UI.toast("🧠 Loaded: " .. Core.Brain.name)
+	else
+		UI.toast("⚠️ " .. tostring(err))
+	end
+	UI.refresh()
+	UI.renderBrains()
+end
+
+function UI.create()
+	UI.stopLearning()
+	Brain.create(nil)
+	UI.toast("🧠 New brain for " .. Core.Brain.placeName)
+	UI.refresh()
+	UI.renderBrains()
+end
+
+function UI.delete(id)
+	if Core.Brain.id == id then
+		UI.stopLearning()
+	end
+	Brain.delete(id)
+	UI.toast("🗑 Brain deleted")
+	UI.refresh()
+	UI.renderBrains()
+end
+
+-- Two taps to delete, so a stray tap cannot wipe a brain.
+function UI.askDelete(id, btn)
+	if UI.pending and UI.pending.id == id and os.clock() - UI.pending.t < 3 then
+		UI.pending = nil
+		UI.delete(id)
+		return
+	end
+	UI.pending = { id = id, t = os.clock() }
+	btn.Text = "Sure? Tap again"
+	task.delay(3.1, function()
+		if UI.pending and UI.pending.id == id then
+			UI.pending = nil
+		end
+		if btn.Parent then
+			btn.Text = "🗑 Delete"
+		end
+	end)
+end
+
+function UI.setCap(n)
+	Core.Settings.tokens = math.clamp(n, 100, 2000)
+	Core.Tokens.max = Core.Settings.tokens
+	Core.Tokens.cur = math.min(Core.Tokens.cur, Core.Tokens.max)
+	Brain.saveSettings()
+	UI.renderSettings()
+	UI.refresh()
+end
+
+function UI.toggleTheme()
+	Core.Settings.theme = Theme.isDark and "light" or "dark"
+	Brain.saveSettings()
+	UI.build()
+end
+
+-- ============================================================
+-- Pages
+-- ============================================================
+
+local function buildHome(page)
+	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
+	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
+	UI.L.stats = label(page, "", 14, Theme.c.txt, 11)
+	UI.L.perf = label(page, "", 14, Theme.c.dim, 10)
+
+	barRow(page, "tok", "🪙 Tokens", Theme.c.warn)
+	barRow(page, "move", "🏃 Movement", Theme.c.ok)
+	barRow(page, "ui", "🖱 UI clicks", Theme.c.acc)
+	barRow(page, "seq", "🧩 Overall", Color3.fromRGB(160, 110, 255))
+
+	local grid = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 110),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("UIGridLayout", {
+		CellSize = UDim2.new(0.5, -4, 0, 30),
+		CellPadding = UDim2.new(0, 8, 0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, grid)
+
+	UI.B.observer = button(grid, "👁 Observe", nil, Theme.c.ok)
+	UI.B.ghost = button(grid, "👻 Ghost replay", nil, Theme.c.acc)
+	UI.B.clone = button(grid, "🫥 Clone (curious)", nil, Theme.c.acc)
+	UI.B.lend = button(grid, "🤖 Lend", nil, Theme.c.warn)
+	UI.B.save = button(grid, "💾 Save now", nil, Theme.c.brd)
+	UI.B.pause = button(grid, "⏸ Pause", nil, Theme.c.brd)
+
+	track(UI.B.observer.MouseButton1Click:Connect(function()
+		Observer.toggle()
+		UI.refresh()
+	end))
+	track(UI.B.ghost.MouseButton1Click:Connect(function()
+		Ghost.toggle("ghost")
+		UI.refresh()
+	end))
+	track(UI.B.clone.MouseButton1Click:Connect(function()
+		Clone.toggle()
+		UI.refresh()
+	end))
+	track(UI.B.lend.MouseButton1Click:Connect(function()
+		Ghost.toggle("lend")
+		UI.refresh()
+	end))
+	track(UI.B.save.MouseButton1Click:Connect(function()
+		if Brain.save() then
+			UI.toast("💾 Saved " .. Core.Brain.name)
+		else
+			UI.toast("⚠️ Load a brain first (Brains tab)")
+		end
+	end))
+	track(UI.B.pause.MouseButton1Click:Connect(function()
+		AI.paused = not AI.paused
+		UI.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
+		UI.refresh()
+	end))
+
+	label(page, "Keys: G observe · H ghost · K clone · F reclaim · J panel", 16, Theme.c.dim, 10)
+end
+
+local function buildBrains(page)
+	local newBtn = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	newBtn.Text = "＋ New brain for " .. Brain.placeName()
+	track(newBtn.MouseButton1Click:Connect(UI.create))
+
+	label(
+		page,
+		"Every brain is kept. Nothing loads by itself: tap Load on the one you want. A game can have many brains.",
+		30,
+		Theme.c.dim,
+		10
+	)
+
+	local holder = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
+	UI.holder = holder
+end
+
+local function buildSettings(page)
+	UI.B.theme = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.theme.MouseButton1Click:Connect(UI.toggleTheme))
+
+	UI.L.cap = label(page, "", 16, Theme.c.txt, 12, true)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local minus = button(row, "−100", UDim2.new(0.5, -4, 1, 0), Theme.c.brd)
+	minus.Position = UDim2.new(0, 0, 0, 0)
+	local plus = button(row, "+100", UDim2.new(0.5, -4, 1, 0), Theme.c.brd)
+	plus.Position = UDim2.new(0.5, 4, 0, 0)
+	track(minus.MouseButton1Click:Connect(function()
+		UI.setCap(Core.Settings.tokens - 100)
+	end))
+	track(plus.MouseButton1Click:Connect(function()
+		UI.setCap(Core.Settings.tokens + 100)
+	end))
+
+	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
+
+	UI.B.unload = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.err)
+	track(UI.B.unload.MouseButton1Click:Connect(function()
+		if not Brain.isActive() then
+			UI.toast("Nothing is loaded")
+			return
+		end
+		local name = Core.Brain.name
+		UI.stopLearning()
+		Brain.unload()
+		UI.toast("⏏ Unloaded " .. name .. " (saved)")
+		UI.refresh()
+		UI.renderSettings()
+	end))
+
+	label(page, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
+end
+
+function UI.renderSettings()
+	if not UI.B.theme then
+		return
+	end
+	UI.B.theme.Text = Theme.isDark and "☀️ Switch to light theme" or "🌙 Switch to dark theme"
+	UI.L.cap.Text = "🪙 Token cap: " .. Core.Settings.tokens
+	local k = Core.Settings.keys
+	UI.L.keys.Text = string.format(
+		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
+		k.observe,
+		k.ghost,
+		k.clone,
+		k.reclaim,
+		k.gui
+	)
+	UI.B.unload.Text = Brain.isActive() and ("⏏ Unload \"" .. Core.Brain.name .. "\"") or "⏏ Nothing loaded"
+end
+
+-- ============================================================
+-- Tune page: optimizer and fine-tuning (per brain)
+-- ============================================================
+
+local TUNE_STEPS = {
+	{ key = "lr", title = "Learning rate", step = 0.25, min = 0.25, max = 4, dec = 2 },
+	{ key = "minConf", title = "Min confidence to replay", step = 5, min = 0, max = 90, dec = 0 },
+	{ key = "maxSessions", title = "Max sessions kept", step = 10, min = 5, max = 500, dec = 0 },
+	{ key = "budget", title = "Replay action budget", step = 100, min = 50, max = 2000, dec = 0 },
+	{ key = "mentalCap", title = "Map cells cap", step = 500, min = 100, max = 10000, dec = 0 },
+	{ key = "minVisits", title = "Min visits to keep a cell", step = 1, min = 1, max = 10, dec = 0 },
+}
+UI.TUNE_STEPS = TUNE_STEPS
+
+local TUNE_HINT = "Standard uses everything. Effective replays a thinned session. MoE routes each replay to the expert that fits the goal. Compact merges map cells. Fine-tune cleans this brain with the values above."
+
+local function needBrain()
+	if Brain.isActive() then
+		return true
+	end
+	UI.toast("🧠 Load a brain first (Brains tab)")
+	return false
+end
+
+local function buildTune(page)
+	UI.L.method = label(page, "", 16, Theme.c.acc, 12, true)
+	UI.L.methodDesc = label(page, "", 40, Theme.c.dim, 10)
+	UI.B.method = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.acc)
+	track(UI.B.method.MouseButton1Click:Connect(UI.cycleMethod))
+
+	for _, def in ipairs(TUNE_STEPS) do
+		local row = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 28),
+			BackgroundTransparency = 1,
+			LayoutOrder = nextOrder(),
+		}, page)
+		new("TextLabel", {
+			Text = def.title,
+			Size = UDim2.new(0.5, 0, 1, 0),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.Gotham,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+		local minus = button(row, "−", UDim2.new(0, 28, 0, 24), Theme.c.brd)
+		minus.Position = UDim2.new(0.56, 0, 0, 2)
+		UI.tuneVals[def.key] = new("TextLabel", {
+			Position = UDim2.new(0.66, 0, 0, 2),
+			Size = UDim2.new(0.2, 0, 0, 24),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.GothamBold,
+			Text = "",
+		}, row)
+		local plus = button(row, "+", UDim2.new(0, 28, 0, 24), Theme.c.brd)
+		plus.Position = UDim2.new(0.86, 0, 0, 2)
+		track(minus.MouseButton1Click:Connect(function()
+			UI.stepTune(def, -1)
+		end))
+		track(plus.MouseButton1Click:Connect(function()
+			UI.stepTune(def, 1)
+		end))
+	end
+
+	UI.B.finetune = button(page, "🎛 Fine-tune brain now", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	track(UI.B.finetune.MouseButton1Click:Connect(UI.finetune))
+	UI.L.tuneNote = label(page, TUNE_HINT, 56, Theme.c.dim, 10)
+end
+
+function UI.renderTune()
+	if not UI.B.method then
+		return
+	end
+	local t = Brain.tune()
+	local info = Optimize.info(t.method)
+	UI.L.method.Text = "Optimizer: " .. info.name .. (Brain.isActive() and "" or "  (load a brain to change)")
+	UI.L.methodDesc.Text = info.desc
+	UI.B.method.Text = "🔁 Next optimizer"
+	for _, def in ipairs(TUNE_STEPS) do
+		UI.tuneVals[def.key].Text = string.format("%." .. def.dec .. "f", t[def.key])
+	end
+	if UI.lastFinetune and UI.lastFinetune.brain == Core.Brain.id then
+		UI.L.tuneNote.Text = UI.lastFinetune.text
+	else
+		UI.L.tuneNote.Text = TUNE_HINT
+	end
+end
+
+function UI.cycleMethod()
+	if not needBrain() then
+		return
+	end
+	Brain.setTune("method", Optimize.next(Brain.tune().method))
+	UI.toast("Optimizer: " .. Optimize.info(Brain.tune().method).name)
+	UI.renderTune()
+end
+
+function UI.stepTune(def, dir)
+	if not needBrain() then
+		return
+	end
+	local v = math.clamp(Brain.tune()[def.key] + dir * def.step, def.min, def.max)
+	if def.dec > 0 then
+		v = math.floor(v * 100 + 0.5) / 100
+	end
+	Brain.setTune(def.key, v)
+	UI.renderTune()
+end
+
+function UI.finetune()
+	if not needBrain() then
+		return
+	end
+	local r = Brain.finetune()
+	UI.lastFinetune = {
+		brain = Core.Brain.id,
+		text = string.format(
+			"Fine-tuned: removed %d session(s) and %d map cell(s). Kept %d session(s), %d cell(s).",
+			r.removedSessions,
+			r.removedCells,
+			r.keptSessions,
+			r.keptCells
+		),
+	}
+	UI.toast("🎛 Fine-tuned " .. Core.Brain.name)
+	UI.refresh()
+	UI.renderTune()
+end
+
+local function brainCard(parent, m, isActive)
+	local here = m.placeId == tostring(game.PlaceId)
+	local card = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 64),
+		BackgroundColor3 = isActive and Theme.c.acc or Theme.c.panel,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+	}, parent)
+	corner(card, 8)
+
+	local fg = isActive and Color3.new(1, 1, 1) or Theme.c.txt
+	local sub = isActive and Color3.new(1, 1, 1) or Theme.c.dim
+
+	new("TextLabel", {
+		Text = "🎮 " .. tostring(m.placeName) .. (here and "  · this game" or ""),
+		Position = UDim2.new(0, 10, 0, 6),
+		Size = UDim2.new(1, -118, 0, 14),
+		BackgroundTransparency = 1,
+		TextColor3 = sub,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card)
+	new("TextLabel", {
+		Text = "🧠 " .. tostring(m.name),
+		Position = UDim2.new(0, 10, 0, 21),
+		Size = UDim2.new(1, -118, 0, 16),
+		BackgroundTransparency = 1,
+		TextColor3 = fg,
+		TextSize = 13,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card)
+	new("TextLabel", {
+		Text = string.format(
+			"Sessions %d · Actions %d · Conf %d%% · %s",
+			m.sessions or 0,
+			m.actions or 0,
+			m.conf or 0,
+			os.date("%d %b %Y", m.updated or 0)
+		),
+		Position = UDim2.new(0, 10, 0, 42),
+		Size = UDim2.new(1, -118, 0, 14),
+		BackgroundTransparency = 1,
+		TextColor3 = sub,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card)
+
+	local load = button(card, isActive and "✓ Active" or "Load", UDim2.new(0, 98, 0, 24), isActive and Theme.c.ok or Theme.c.acc)
+	load.Position = UDim2.new(1, -106, 0, 6)
+	if not isActive then
+		track(load.MouseButton1Click:Connect(function()
+			UI.load(m.id)
+		end))
+	end
+
+	local del = button(card, "🗑 Delete", UDim2.new(0, 98, 0, 22), Theme.c.err)
+	del.Position = UDim2.new(1, -106, 0, 36)
+	del.TextSize = 10
+	track(del.MouseButton1Click:Connect(function()
+		UI.askDelete(m.id, del)
+	end))
+end
+
+function UI.renderBrains()
+	local holder = UI.holder
+	if not holder then
+		return
+	end
+	for _, c in ipairs(holder:GetChildren()) do
+		if c:IsA("GuiObject") then
+			c:Destroy()
+		end
+	end
+	local list = Brain.list()
+	if #list == 0 then
+		label(holder, "No brains yet. Tap “New brain” above to start one for this game.", 30, Theme.c.dim, 10)
+		return
+	end
+	for _, m in ipairs(list) do
+		brainCard(holder, m, Brain.isActive() and Core.Brain.id == m.id)
+	end
+end
+
+-- ============================================================
+-- Frame
+-- ============================================================
+
+function UI.build()
+	Theme.set(Core.Settings.theme == "dark")
+	for _, c in ipairs(UI.conns) do
+		c:Disconnect()
+	end
+	UI.conns = {}
+	UI.toasts = {}
+	UI.bars = {}
+	UI.L = {}
+	UI.B = {}
+	UI.tabs = {}
+	UI.pages = {}
+	UI.tuneVals = {}
+	order = 0
+	Core.destroy(UI.screen)
+
+	local sg = new("ScreenGui", {
+		Name = "AdaptivityAIGUI",
+		ResetOnSpawn = false,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, Core.PlayerGui)
+	UI.screen = sg
+
+	local mini = new("TextButton", {
+		Text = "🧠",
+		Size = UDim2.new(0, 42, 0, 42),
+		Position = UDim2.new(0, 10, 0.4, 0),
+		BackgroundColor3 = Theme.c.acc,
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+		BorderSizePixel = 0,
+		Visible = not UI.visible,
+	}, sg)
+	corner(mini, 21)
+	track(mini.MouseButton1Click:Connect(UI.toggle))
+	UI.mini = mini
+
+	local f = new("Frame", {
+		Size = UDim2.new(0, 480, 0, 400),
+		Position = UDim2.new(0, 10, 0.1, 0),
+		BackgroundColor3 = Theme.c.bg,
+		BorderSizePixel = 0,
+		Visible = UI.visible,
+		ClipsDescendants = true,
+	}, sg)
+	corner(f, 10)
+	UI.frame = f
+
+	-- Header: title, active-brain line, close
+	local header = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 44),
+		BackgroundColor3 = Theme.c.panel,
+		BorderSizePixel = 0,
+	}, f)
+	new("TextLabel", {
+		Text = "🧠 AdaptivityAI",
+		Position = UDim2.new(0, 10, 0, 4),
+		Size = UDim2.new(1, -50, 0, 20),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.txt,
+		TextSize = 14,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, header)
+	UI.subtitle = new("TextLabel", {
+		Position = UDim2.new(0, 10, 0, 24),
+		Size = UDim2.new(1, -50, 0, 16),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.dim,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, header)
+	local close = new("TextButton", {
+		Text = "✕",
+		Position = UDim2.new(1, -34, 0, 9),
+		Size = UDim2.new(0, 26, 0, 26),
+		BackgroundColor3 = Theme.c.err,
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		BorderSizePixel = 0,
+	}, header)
+	corner(close, 6)
+	track(close.MouseButton1Click:Connect(UI.toggle))
+	draggable(header, f)
+
+	-- Tabs
+	local tabBar = new("Frame", {
+		Position = UDim2.new(0, 0, 0, 46),
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+	}, f)
+	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "tune", "🎛 Tune" }, { "settings", "⚙ Settings" } }
+	for i, def in ipairs(defs) do
+		local key = def[1]
+		local b = new("TextButton", {
+			Text = def[2],
+			Position = UDim2.new((i - 1) / #defs, 4, 0, 0),
+			Size = UDim2.new(1 / #defs, -8, 1, 0),
+			BackgroundColor3 = Theme.c.panel,
+			TextColor3 = Theme.c.txt,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			BorderSizePixel = 0,
+		}, tabBar)
+		corner(b, 6)
+		UI.tabs[key] = b
+		track(b.MouseButton1Click:Connect(function()
+			UI.showPage(key)
+		end))
+	end
+
+	-- Pages
+	local container = new("Frame", {
+		Position = UDim2.new(0, 0, 0, 80),
+		Size = UDim2.new(1, 0, 1, -80),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+	}, f)
+	local homePage = pageFrame(container, "home")
+	buildHome(homePage)
+	UI.pages.home = homePage
+	local brainsPage = pageFrame(container, "brains")
+	buildBrains(brainsPage)
+	UI.pages.brains = brainsPage
+	local tunePage = pageFrame(container, "tune")
+	buildTune(tunePage)
+	UI.pages.tune = tunePage
+	local settingsPage = pageFrame(container, "settings")
+	buildSettings(settingsPage)
+	UI.pages.settings = settingsPage
+
+	-- Resize grip
+	local grip = new("TextButton", {
+		Text = "",
+		Position = UDim2.new(1, -16, 1, -16),
+		Size = UDim2.new(0, 16, 0, 16),
+		BackgroundColor3 = Theme.c.acc,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+	}, f)
+	corner(grip, 4)
+	resizable(grip, f)
+
+	UI.showPage(UI.page)
+	UI.refresh()
+end
+
+-- Live numbers. Called about once a second by the main loop.
+function UI.refresh()
+	if not UI.screen or not UI.L.mode then
+		return
+	end
+	local L, B = UI.L, UI.B
+	local pl = Brain.ensurePlace()
+	local active = Brain.isActive()
+
+	if UI.subtitle then
+		UI.subtitle.Text = active and ("🧠 " .. Core.Brain.name .. "  ·  🎮 " .. Core.Brain.placeName)
+			or "No brain loaded: open the 🧠 Brains tab"
+	end
+
+	local mode = Clone.active and "clone" or AI.mode
+	L.mode.Text = (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or "")
+	L.mode.TextColor3 = modeColor(mode, active)
+	L.goal.Text = string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
+	L.stats.Text = string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0)
+	L.perf.Text = string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB())
+
+	setBar("tok", T.cur / T.max * 100, string.format("%d/%d", math.floor(T.cur), T.max))
+	setBar("move", pl.conf.move)
+	setBar("ui", pl.conf.ui)
+	setBar("seq", pl.conf.seq)
+
+	B.observer.Text = Observer.active and "⏹ Stop observing" or "👁 Observe"
+	B.ghost.Text = AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay"
+	B.clone.Text = Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)"
+	B.lend.Text = AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend"
+	B.pause.Text = AI.paused and "▶ Resume" or "⏸ Pause"
+	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
+		B[key].BackgroundTransparency = active and 0 or 0.45
+	end
+	if UI.page == "tune" then
+		UI.renderTune()
+	end
+end
+
+-- Route all toasts through the GUI once it exists.
+Core.toast = UI.toast
+
+return UI

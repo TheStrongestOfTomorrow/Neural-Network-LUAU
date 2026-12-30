@@ -1,314 +1,627 @@
--- brain.lua - Main Brain State Manager
--- Manages all AI components and coordinates learning/generation
+-- brain.lua
+-- Brain manager. A brain is one saved memory. A game can have many brains,
+-- and every brain is kept until you delete it. Nothing loads automatically:
+-- you pick a brain in the Brains tab. Learning and replay need a loaded brain.
+--
+-- Disk layout (executor workspace, offline):
+--   AdaptivityAI/settings.json      theme, token cap, keybinds
+--   AdaptivityAI/index.json         brain list (metadata shown in the UI)
+--   AdaptivityAI/brains/<id>.json   one brain's full memory
 
-local Models = require(script.Parent.models)
-local Markov = require(script.Parent.markov)
-local Bayes = require(script.Parent.bayes)
-local Utils = require(script.Parent.utils)
-local NeuralLM = require(script.Parent.neural_lm)
-local NeuralWeights = require(script.Parent.neural_weights)
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
+
+local Core = require(script.Parent.core)
+local Learning = require(script.Parent.learning)
+local Perf = require(script.Parent.perf)
+local Optimize = require(script.Parent.optimize)
 
 local Brain = {}
-Brain.__index = Brain
 
---- Create a new brain instance for a model
----@param modelKey string Key of the model to use
----@return Brain
-function Brain.new(modelKey)
-	local self = setmetatable({}, Brain)
+local ROOT = "AdaptivityAI"
+local DIR = ROOT .. "/brains"
+local INDEX = ROOT .. "/index.json"
+local SETTINGS = ROOT .. "/settings.json"
+-- Per-brain tuning. Every brain keeps its own values.
+local TUNE_DEFAULTS = {
+	method = "standard", -- standard | effective | moe | compact
+	lr = 1.0, -- learning rate: how fast confidence grows (0.25 .. 4)
+	minConf = 25, -- confidence needed before Clone / Ghost / Lend start
+	maxSessions = 50, -- newest sessions kept by fine-tune
+	budget = 400, -- actions per replay for the effective method
+	mentalCap = 2000, -- max mental-map cells kept
+	minVisits = 1, -- fine-tune drops map cells visited fewer times
+}
 
-	self.modelKey = modelKey or "flash"
-	self.config = Models[self.modelKey]
-
-	-- Initialize components
-	self.markov = Markov.new(self.config)
-	self.bayes = Bayes.new()
-	self.neural = type(NeuralWeights) == "table" and NeuralLM.new(NeuralWeights) or nil
-
-	-- Memory and context
-	self.memory = {}
-	self.contextTokens = 0
-	self.totalInputTokens = 0
-	self.totalOutputTokens = 0
-
-	-- Sessions
-	self.sessions = {}
-	self.currentSessionId = nil
-
-	-- Sentiment lexicon (simplified)
-	self.sentiment = {
-		pos = {"good", "great", "awesome", "love", "happy", "yes", "sure", "nice"},
-		neg = {"bad", "hate", "sad", "angry", "no", "never", "terrible"}
-	}
-
-	-- Experts registry (Mixture of Experts)
-	self.experts = {
-		general = {keywords = {}, responses = {}},
-		greeting = {keywords = {"hi", "hello", "hey", "sup", "yo"}, responses = {}},
-		farewell = {keywords = {"bye", "goodbye", "see ya", "later"}, responses = {}},
-		question = {keywords = {"what", "why", "how", "when", "where", "who"}, responses = {}},
-		compliment = {keywords = {"cool", "awesome", "amazing", "great"}, responses = {}},
-	}
-
-	return self
-end
-
---- Process and learn from input text
----@param text string
----@param intent? string
-function Brain:learn(text, intent)
-	intent = intent or "general"
-
-	-- Learn with Markov chains
-	self.markov:learn(text, self.config.learningRate)
-
-	-- Learn with Bayes classifier
-	self.bayes:learn(text, intent)
-
-	-- Update token counts
-	local tokens = Utils.countTokens(text)
-	self.totalInputTokens += tokens
-	self:updateContextTokens(tokens)
-end
-
---- Generate response to input
----@param input string
----@param mode? table Generation mode
----@return string
-function Brain:respond(input, mode)
-	mode = mode or self.config.modes[self.config.defaultMode]
-
-	-- Prefer the trained neural student when a validated checkpoint is bundled.
-	if self.neural and self.neural.trained then
-		local candidate = self.neural:generate(input, 160, mode.temperature)
-		if candidate and #candidate > 0 then
-			self:storeMemory(input, candidate, "neural")
-			self.totalOutputTokens += Utils.countTokens(candidate)
-			return candidate
+local function copyTune(src)
+	local t = {}
+	for k, v in pairs(TUNE_DEFAULTS) do
+		t[k] = v
+	end
+	for k, v in pairs(src or {}) do
+		if TUNE_DEFAULTS[k] ~= nil then
+			t[k] = v
 		end
 	end
-
-	-- Bootstrap fallback stays available until a trained checkpoint is promoted.
-	-- Classify intent
-	local intent, confidence = self.bayes:classify(input, self.config.bayesSmoothing)
-
-	-- Route to appropriate expert
-	local expertResponse = self:getExpertResponse(intent, input)
-	if expertResponse then
-		return expertResponse
-	end
-
-	-- Generate with Markov chain
-	local candidate = self.markov:generate(input, self.config.maxTokens, mode)
-
-	-- Quality checks
-	if not self:isCoherent(candidate, mode) then
-		candidate = self:getFallbackResponse()
-	end
-
-	-- Store in memory
-	self:storeMemory(input, candidate, intent)
-
-	-- Update token counts
-	local tokens = Utils.countTokens(candidate)
-	self.totalOutputTokens += tokens
-
-	return candidate
+	return t
 end
+local PID = tostring(game.PlaceId)
 
---- Get response from expert system
----@param intent string
----@param input string
----@return string?
-function Brain:getExpertResponse(intent, input)
-	local expert = self.experts[intent]
-	if not expert or #expert.keywords == 0 then return nil end
+-- ============================================================
+-- Helpers
+-- ============================================================
 
-	-- Check if input matches expert keywords
-	local inputLower = string.lower(input)
-	for _, keyword in ipairs(expert.keywords) do
-		if string.find(inputLower, keyword) then
-			-- Return learned response or generate one
-			if #expert.responses > 0 then
-				return expert.responses[math.random(1, #expert.responses)]
-			end
-			break
-		end
+local function encode(v)
+	local ok, s = pcall(HttpService.JSONEncode, HttpService, v)
+	if ok then
+		return s
 	end
-
 	return nil
 end
 
---- Check if text is coherent
----@param text string
----@param mode table
----@return boolean
-function Brain:isCoherent(text, mode)
-	if not text or #text < 3 then return false end
-
-	local score = self.markov:score(text, mode)
-	local threshold = self.config.coherenceThreshold or 0.4
-
-	return score >= threshold
+local function decode(s)
+	if type(s) ~= "string" or s == "" then
+		return nil
+	end
+	local ok, v = pcall(HttpService.JSONDecode, HttpService, s)
+	if ok and type(v) == "table" then
+		return v
+	end
+	return nil
 end
 
---- Store memory of conversation
----@param input string
----@param output string
----@param intent string
-function Brain:storeMemory(input, output, intent)
-	table.insert(self.memory, {
-		input = input,
-		output = output,
-		intent = intent,
-		timestamp = os.time()
+local function readJson(path)
+	if not Core.Exec.isFile(path) then
+		return nil
+	end
+	return decode(Core.Exec.read(path))
+end
+
+local function writeJson(path, v)
+	local s = encode(v)
+	if s then
+		Core.Exec.write(path, s)
+		return true
+	end
+	return false
+end
+
+local function newId()
+	local ok, g = pcall(function()
+		return HttpService:GenerateGUID(false)
+	end)
+	if ok and type(g) == "string" then
+		return (string.gsub(g, "[^%w]", ""))
+	end
+	return "b" .. tostring(os.time()) .. tostring(math.random(100000, 999999))
+end
+
+-- Place name is fetched once, during init (yielding is only safe there).
+local placeNameCache = nil
+function Brain.placeName()
+	if placeNameCache then
+		return placeNameCache
+	end
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfo(game.PlaceId)
+	end)
+	if ok and info and info.Name then
+		placeNameCache = info.Name
+		return placeNameCache
+	end
+	return "Place " .. PID
+end
+
+local function newData()
+	return {
+		sess = {},
+		mental = {},
+		macros = {},
+		known = {},
+		conf = { move = 0, ui = 0, seq = 0 },
+		totalActions = 0,
+		tune = copyTune(),
+		updated = os.time(),
+	}
+end
+
+-- Fill any missing field so older saves keep working.
+local function normalize(d)
+	d = d or {}
+	d.sess = d.sess or {}
+	d.mental = d.mental or {}
+	d.macros = d.macros or {}
+	d.known = d.known or {}
+	d.conf = d.conf or {}
+	d.conf.move = d.conf.move or 0
+	d.conf.ui = d.conf.ui or 0
+	d.conf.seq = d.conf.seq or 0
+	d.totalActions = d.totalActions or 0
+	d.updated = d.updated or os.time()
+	d.tune = copyTune(d.tune)
+	return d
+end
+
+-- Normalize, then derive totals from the sessions. Returns the same table.
+local function derived(d)
+	d = normalize(d)
+	Brain.recalc(d)
+	return d
+end
+
+local function blankActive()
+	return {
+		active = false,
+		id = nil,
+		name = "",
+		placeId = PID,
+		placeName = placeNameCache or ("Place " .. PID),
+		created = 0,
+		updated = 0,
+		data = newData(),
+	}
+end
+
+Core.Brain = blankActive()
+
+-- ============================================================
+-- Index (list of brains) and files
+-- ============================================================
+
+Brain.index = { migrated = false, brains = {} }
+
+local function saveIndex()
+	writeJson(INDEX, Brain.index)
+end
+
+local function findMeta(id)
+	for i, m in ipairs(Brain.index.brains) do
+		if m.id == id then
+			return m, i
+		end
+	end
+	return nil, nil
+end
+
+local function metaOf(b)
+	local d = b.data
+	return {
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		sessions = #d.sess,
+		actions = d.totalActions or 0,
+		conf = math.floor(d.conf.seq or 0),
+	}
+end
+
+local function upsertMeta(b)
+	local _, i = findMeta(b.id)
+	local meta = metaOf(b)
+	if i then
+		Brain.index.brains[i] = meta
+	else
+		table.insert(Brain.index.brains, meta)
+	end
+end
+
+local function brainPath(id)
+	return DIR .. "/" .. id .. ".json"
+end
+
+local function writeBrain(b)
+	return writeJson(brainPath(b.id), {
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		data = b.data,
 	})
-
-	-- Limit memory size
-	while #self.memory > self.config.memorySlots do
-		table.remove(self.memory, 1)
-	end
 end
 
---- Get context from memory
----@return string
-function Brain:getContext()
-	if #self.memory == 0 then return "" end
+-- ============================================================
+-- Settings
+-- ============================================================
 
-	local recent = self.memory[#self.memory]
-	if recent then
-		return "Previous: " .. recent.output
+function Brain.loadSettings()
+	local s = readJson(SETTINGS)
+	if not s then
+		return
 	end
-
-	return ""
-end
-
---- Update context token count
----@param tokens number
-function Brain:updateContextTokens(tokens)
-	self.contextTokens += tokens
-
-	-- Trim if over limit
-	if self.contextTokens > self.config.contextLimit then
-		self:trimContext()
+	if type(s.theme) == "string" then
+		Core.Settings.theme = s.theme
 	end
-end
-
---- Trim old memories to stay within context limit
-function Brain:trimContext()
-	while self.contextTokens > self.config.contextLimit and #self.memory > 0 do
-		local oldest = table.remove(self.memory, 1)
-		if oldest then
-			self.contextTokens -= Utils.countTokens(oldest.input .. " " .. oldest.output)
+	if type(s.tokens) == "number" then
+		Core.Settings.tokens = math.clamp(s.tokens, 100, 2000)
+	end
+	if type(s.keys) == "table" then
+		for k in pairs(Core.Settings.keys) do
+			if type(s.keys[k]) == "string" then
+				Core.Settings.keys[k] = s.keys[k]
+			end
 		end
 	end
 end
 
---- Get fallback response when generation fails
----@return string
-function Brain:getFallbackResponse()
-	local fallbacks = {
-		"That's interesting!",
-		"I see what you mean.",
-		"Tell me more about that.",
-		"Hmm, let me think about that.",
-		"Interesting point!",
+function Brain.saveSettings()
+	writeJson(SETTINGS, Core.Settings)
+end
+
+-- ============================================================
+-- Migration: older single-file brains (brain_<placeId>.json)
+-- Imported once as separate brains. Old files are left on disk untouched.
+-- ============================================================
+
+local function importLegacy()
+	if Brain.index.migrated then
+		return 0
+	end
+	local files = {}
+	if listfiles then
+		local ok, list = pcall(listfiles, ROOT)
+		if ok and type(list) == "table" then
+			for _, p in ipairs(list) do
+				if type(p) == "string" and string.match(p, "brain_%d+%.json$") then
+					table.insert(files, p)
+				end
+			end
+		end
+	end
+	local single = ROOT .. "/brain_" .. PID .. ".json"
+	if #files == 0 and Core.Exec.isFile(single) then
+		table.insert(files, single)
+	end
+
+	local count = 0
+	for _, path in ipairs(files) do
+		local raw = readJson(path)
+		if raw then
+			if type(raw.cfg) == "table" then
+				if type(raw.cfg.theme) == "string" then
+					Core.Settings.theme = raw.cfg.theme
+				end
+				if type(raw.cfg.tokens) == "number" then
+					Core.Settings.tokens = math.clamp(raw.cfg.tokens, 100, 2000)
+				end
+			end
+			if type(raw.places) == "table" then
+				for pid, pl in pairs(raw.places) do
+					if type(pl) == "table" then
+						local name = pl.name or ("Place " .. tostring(pid))
+						local now = os.time()
+						local b = {
+							id = newId(),
+							name = name .. " (imported)",
+							placeId = tostring(pid),
+							placeName = name,
+							created = now,
+							updated = pl.updated or now,
+							data = derived(pl),
+						}
+						writeBrain(b)
+						upsertMeta(b)
+						count += 1
+					end
+				end
+			end
+		end
+	end
+	Brain.index.migrated = true
+	saveIndex()
+	return count
+end
+
+-- ============================================================
+-- Public API
+-- ============================================================
+
+-- Call once at startup. Loads settings and the index. Loads NO brain.
+function Brain.init()
+	Core.Exec.makeDir(ROOT)
+	Core.Exec.makeDir(DIR)
+	Brain.placeName() -- resolve the game name while yielding is allowed
+	Core.Brain = blankActive()
+
+	Brain.loadSettings()
+	local idx = readJson(INDEX)
+	if idx and type(idx.brains) == "table" then
+		idx.migrated = idx.migrated and true or false
+		Brain.index = idx
+	end
+	local imported = importLegacy()
+	Brain.saveSettings()
+	return imported
+end
+
+function Brain.isActive()
+	return Core.Brain.active == true
+end
+
+-- Brains for the list. This game first, then most recently used.
+function Brain.list()
+	local out = {}
+	for _, m in ipairs(Brain.index.brains) do
+		table.insert(out, m)
+	end
+	table.sort(out, function(a, b)
+		local ah, bh = a.placeId == PID, b.placeId == PID
+		if ah ~= bh then
+			return ah
+		end
+		return (a.updated or 0) > (b.updated or 0)
+	end)
+	return out
+end
+
+-- Create a new brain for the current game and make it active.
+-- Existing brains are kept. The current brain is saved first.
+function Brain.create(name)
+	if Brain.isActive() then
+		Brain.save()
+	end
+	local now = os.time()
+	local count = 0
+	for _, m in ipairs(Brain.index.brains) do
+		if m.placeId == PID then
+			count += 1
+		end
+	end
+	local b = {
+		id = newId(),
+		name = (name and name ~= "") and name or ("Brain #" .. (count + 1)),
+		placeId = PID,
+		placeName = Brain.placeName(),
+		created = now,
+		updated = now,
+		data = newData(),
 	}
-	return fallbacks[math.random(1, #fallbacks)]
-end
-
---- Calculate sentiment score of text
----@param text string
----@return number
-function Brain:sentimentScore(text)
-	local textLower = string.lower(text)
-	local score = 0
-
-	for _, word in ipairs(self.sentiment.pos) do
-		if string.find(textLower, word) then score += 1 end
-	end
-
-	for _, word in ipairs(self.sentiment.neg) do
-		if string.find(textLower, word) then score -= 1 end
-	end
-
-	return score
-end
-
---- Create a new chat session
----@return string Session ID
-function Brain:newSession()
-	local sessionId = "session_" .. os.time()
-	self.currentSessionId = sessionId
-
-	self.sessions[sessionId] = {
-		id = sessionId,
-		title = "New Chat",
-		messages = {},
-		createdAt = os.time()
+	writeBrain(b)
+	upsertMeta(b)
+	saveIndex()
+	Core.Brain = {
+		active = true,
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		data = b.data,
 	}
-
-	return sessionId
+	return b.id
 end
 
---- Add message to current session
----@param text string
----@param role string "user" or "bot"
----@param intent? string
-function Brain:addToSession(text, role, intent)
-	if not self.currentSessionId then
-		self:newSession()
+-- Load a saved brain by id. Saves the current brain first.
+function Brain.activate(id)
+	local meta = findMeta(id)
+	if not meta then
+		return false, "that brain no longer exists"
 	end
+	local raw = readJson(brainPath(id))
+	if not raw or type(raw.data) ~= "table" then
+		return false, "brain file is missing or damaged"
+	end
+	if Brain.isActive() then
+		Brain.save()
+	end
+	Core.Brain = {
+		active = true,
+		id = id,
+		name = raw.name or meta.name,
+		placeId = raw.placeId or meta.placeId,
+		placeName = raw.placeName or meta.placeName,
+		created = raw.created or meta.created,
+		updated = raw.updated or meta.updated,
+		-- Totals are derived from the sessions, so never trust stored counters.
+		data = derived(raw.data),
+	}
+	return true
+end
 
-	local session = self.sessions[self.currentSessionId]
-	if session then
-		table.insert(session.messages, {
-			role = role,
-			text = text,
-			intent = intent or "general",
-			timestamp = os.time()
-		})
+-- Save and deactivate. Nothing is learned until another brain is loaded.
+function Brain.unload()
+	if Brain.isActive() then
+		Brain.save()
+	end
+	Core.Brain = blankActive()
+end
 
-		-- Auto-generate title from first message
-		if #session.messages == 1 and role == "user" then
-			session.title = string.sub(text, 1, 30) .. (#text > 30 and "..." or "")
+-- Delete a brain file and its index entry (unloads it first if active).
+function Brain.delete(id)
+	if Brain.isActive() and Core.Brain.id == id then
+		Brain.unload()
+	end
+	local _, i = findMeta(id)
+	if i then
+		table.remove(Brain.index.brains, i)
+	end
+	Core.Exec.delete(brainPath(id))
+	saveIndex()
+end
+
+-- The data table the learning modules write into. Always a table, even when
+-- inactive; the inactive one is never saved and learning is blocked.
+function Brain.ensurePlace()
+	return Core.Brain.data
+end
+
+-- Confidence and known action types, recomputed from recorded sessions.
+-- Confidence gates Clone and Ghost, so it must reflect real data.
+function Brain.recalc(pl)
+	pl = pl or Brain.ensurePlace()
+	local moveN, uiN, totalN = 0, 0, 0
+	local known = {}
+	for _, s in ipairs(pl.sess) do
+		for _, a in ipairs(s.actions or {}) do
+			totalN += 1
+			local t = a.type
+			known[t] = true
+			if t == "move" or t == "crowd_move" or t == "curious_move" then
+				moveN += 1
+			elseif t == "ui_click" then
+				uiN += 1
+			end
+		end
+	end
+	pl.known = known
+	pl.totalActions = totalN
+	local lr = (pl.tune and pl.tune.lr) or 1
+	local sessions = math.max(1, #pl.sess)
+	pl.conf.move = Learning.confidence(moveN, sessions, lr)
+	pl.conf.ui = Learning.confidence(uiN, sessions, lr)
+	pl.conf.seq = Learning.confidence(totalN, sessions, lr)
+	return pl.conf.seq
+end
+
+-- Mental map: where the player has been (spatially hashed).
+function Brain.mark(pos, tag)
+	local pl = Brain.ensurePlace()
+	local k = Perf.spatialHash(pos)
+	local m = pl.mental[k]
+	if not m then
+		pl.mental[k] = { x = pos.X, y = pos.Y, z = pos.Z, visits = 1, tag = tag }
+	else
+		m.visits = (m.visits or 0) + 1
+		if m.visits > 5 then
+			m.tag = "safe"
 		end
 	end
 end
 
---- Get current session
----@return table?
-function Brain:getCurrentSession()
-	if not self.currentSessionId then return nil end
-	return self.sessions[self.currentSessionId]
+-- Drop single-visit cells until the map fits the cap.
+local function capMental(pl)
+	local cap = (pl.tune and pl.tune.mentalCap) or TUNE_DEFAULTS.mentalCap
+	local n = 0
+	for _ in pairs(pl.mental) do
+		n += 1
+	end
+	if n <= cap then
+		return
+	end
+	for k, v in pairs(pl.mental) do
+		if (v.visits or 0) <= 1 then
+			pl.mental[k] = nil
+			n -= 1
+			if n <= cap then
+				break
+			end
+		end
+	end
 end
 
---- Get effective parameters
----@return number
-function Brain:getEffectiveParams()
-	return self.effectiveParams or self.config.effectiveParams
+-- Save the active brain. Does nothing when no brain is loaded.
+function Brain.save()
+	local B = Core.Brain
+	if not B.active then
+		return false
+	end
+	local T = Core.Tokens
+	local pl = B.data
+	pl.updated = os.time()
+	B.updated = pl.updated
+	Brain.recalc(pl)
+	-- Low tokens: trim only sessions above this brain's maxSessions, keeping the
+	-- richest ones. Never drops sessions while the brain is within its cap.
+	local limit = pl.tune.maxSessions
+	if T.cur < T.max * 0.2 and #pl.sess > limit then
+		table.sort(pl.sess, function(a, b)
+			return #(a.actions or {}) > #(b.actions or {})
+		end)
+		for i = #pl.sess, limit + 1, -1 do
+			table.remove(pl.sess, i)
+		end
+		T.cur = math.min(T.max, T.cur + 50)
+	end
+	capMental(pl)
+	Core.tokensSpend(T.cost.save)
+	writeBrain(B)
+	upsertMeta(B)
+	saveIndex()
+	return true
 end
 
---- Set effective parameters
----@param value number
-function Brain:setEffectiveParams(value)
-	self.effectiveParams = Utils.clamp(
-		value,
-		self.config.effectiveParamsMin,
-		self.config.effectiveParamsMax
-	)
+local function countKeys(t)
+	local n = 0
+	for _ in pairs(t) do
+		n += 1
+	end
+	return n
 end
 
---- Get learning rate
----@return number
-function Brain:getLearningRate()
-	return self.learningRate or self.config.learningRate
+-- The active brain's tuning table.
+function Brain.tune()
+	return Core.Brain.data.tune
 end
 
---- Set learning rate
----@param value number
-function Brain:setLearningRate(value)
-	self.learningRate = Utils.clamp(value, 0.01, 0.5)
+-- Set one tuning value and save. Unknown keys are rejected.
+function Brain.setTune(key, value)
+	if TUNE_DEFAULTS[key] == nil or not Brain.isActive() then
+		return false
+	end
+	Core.Brain.data.tune[key] = value
+	return Brain.save()
+end
+
+-- Confidence gate for Clone / Ghost / Lend, from this brain's minConf.
+function Brain.gate(pl)
+	pl = pl or Brain.ensurePlace()
+	Brain.recalc(pl)
+	return pl.conf.seq >= pl.tune.minConf
+end
+
+-- Fine-tune the active brain with its current settings: drop noisy sessions,
+-- keep the newest ones, prune weak map cells, compact (if chosen), then
+-- recompute every derived number. Returns a summary, or nil with no brain.
+function Brain.finetune()
+	if not Brain.isActive() then
+		return nil
+	end
+	local pl = Core.Brain.data
+	local t = pl.tune
+	local sessBefore, cellsBefore = #pl.sess, countKeys(pl.mental)
+
+	local kept = {}
+	for _, s in ipairs(pl.sess) do
+		if #(s.actions or {}) >= 3 then
+			table.insert(kept, s)
+		end
+	end
+	table.sort(kept, function(a, b)
+		return (a.id or 0) > (b.id or 0)
+	end)
+	local limit = t.maxSessions
+	if t.method == "compact" then
+		limit = math.min(limit, 25)
+	end
+	while #kept > limit do
+		table.remove(kept)
+	end
+	pl.sess = kept
+
+	if t.minVisits > 1 then
+		for k, m in pairs(pl.mental) do
+			if (m.visits or 0) < t.minVisits then
+				pl.mental[k] = nil
+			end
+		end
+	end
+	if t.method == "compact" then
+		Optimize.compactMental(pl, 32)
+	end
+	capMental(pl)
+	Brain.save() -- recalculates every derived number
+
+	return {
+		removedSessions = sessBefore - #pl.sess,
+		removedCells = cellsBefore - countKeys(pl.mental),
+		keptSessions = #pl.sess,
+		keptCells = countKeys(pl.mental),
+	}
 end
 
 return Brain

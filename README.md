@@ -1,53 +1,90 @@
-# ChatMind
+# AdaptivityAI (Neural-Network-LUAU)
 
-ChatMind is an experimental client-side Roblox chat project. The maintained source now includes a **real, trainable byte-level neural language model** written in Luau: token embeddings, a tanh hidden layer, and next-byte softmax trained with cross-entropy/SGD. It is a deliberately tiny student prototype—not a capable general assistant yet. Until a distilled checkpoint is promoted, the existing bootstrap generator remains active.
+A self-learning Roblox companion for **executors**. It observes you, learns
+patterns per place, and replays what it learned once confidence is high enough.
 
-## Source layout
+- **Executor-only.** No Studio, no server scripts, no RemoteEvents.
+- **Offline.** No HTTP calls, no API keys, nothing leaves the machine.
+- **Per-place memory** saved as JSON through the executor file API.
 
-```text
-src/
-├── main.client.lua              # Client entry point and chat UI
-└── modules/
-    ├── neural_lm.lua            # Luau model, training, evaluation, and generation
-    ├── neural_weights.lua       # Generated student checkpoint (starts empty)
-    └── ...                      # Bootstrap brain, tokenizer, storage, and config
+## Brains
 
-data/prompts.jsonl              # Fixed, non-user teacher prompts
-tools/distill_teacher.py        # Downloads/runs a pinned public teacher locally
-tools/train_student.luau        # Trains the custom Luau student on teacher pairs
-requirements-teacher.txt        # Pinned Python inference dependency
-tools/bundle.py                 # Deterministic source-to-single-file bundler
-tests/                          # Build and neural smoke tests
-dist/ChatMind.lua               # Generated standalone build; do not edit by hand
-.github/workflows/              # PR validation and main-branch distillation
+Every game can have **many brains**. Each brain is one saved memory, and every brain is kept until you delete it.
+
+- **🎛 Tune tab (per brain):** pick an optimizer (Standard, Effective params, Mixture of experts, Compact memory), set learning rate, min confidence, max sessions, replay budget, map-cell cap, and min visits. **Fine-tune** cleans the active brain with those values. Each brain keeps its own settings.
+- **🧠 Brains tab:** lists every saved brain with its game name, sessions, actions, confidence, and date. This game's brains are listed first. Tap **Load** to switch, **New brain** to start a fresh one for the current game, **Delete** (tap twice) to remove one.
+- **Nothing loads automatically.** On startup you pick a brain. Learning, Clone, and Ghost/Lend only run while a brain is loaded.
+- **Switching saves** the brain you leave, so no memory is lost.
+- **Older single-file brains** (`brain_<placeId>.json`) are imported once as separate brains. The old files are left untouched.
+
+Files (offline, in your executor workspace):
+
+```
+AdaptivityAI/settings.json      theme, token cap, keybinds
+AdaptivityAI/index.json         brain list (what the Brains tab shows)
+AdaptivityAI/brains/<id>.json   one brain's full memory
 ```
 
-The older scripts under `ChatMind/` and `ChatMind (1).lua` are historical references. They are not the canonical implementation and are not included in the generated bundle.
+## Layout
 
-## Local checks and build
-
-The bundler and its tests use Python's standard library. Teacher inference additionally uses the pinned packages in `requirements-teacher.txt` and CPU PyTorch. The neural smoke test and Luau trainer run on [Lune](https://github.com/lune-org/lune) 0.11.2.
-
-```sh
-python -m unittest discover -s tests -v
-lune run tests/neural_smoke.luau
-python tools/bundle.py
-python tools/bundle.py --check
+```
+src/main.client.lua        entry point: heartbeat loop + init
+src/modules/core.lua       shared state, tokens, executor file wrappers (leaf)
+src/modules/perf.lua       measured FPS -> quality tier, frame budget, spatial hash
+src/modules/learning.lua   quadratic reinforce / confidence / spatial math
+src/modules/brain.lua      per-place persistence, confidence recalculation, mental map
+src/modules/observer.lua   learns movement, sprints, jumps, UI clicks
+src/modules/insight.lua    macros (action bigrams), novelty anomalies, urgency, goals
+src/modules/clone.lua      curious clone: explores known places, learns crowd movement
+src/modules/ghost.lua      confidence-gated replay: ghost body or Lend (your character)
+src/modules/sense.lua      raycast vision, workspace scanner, trigger learner
+src/modules/theme.lua      light / dark palettes
+src/modules/ui.lua         tabbed panel: Home, Brains, Tune, Settings (draggable, resizable)
+src/modules/optimize.lua   optimizers: Standard, Effective params, Mixture of experts, Compact memory
+src/modules/commands.lua   hotkeys, /adapt chat commands, UI-click learning
 ```
 
-## Teacher distillation
+## Build
 
-The Roblox runtime does not call a teacher model. GitHub Actions downloads the public **HuggingFaceTB/SmolLM2-135M-Instruct** checkpoint (Apache-2.0) at a pinned immutable revision, runs it locally on CPU, and generates responses for `data/prompts.jsonl`. No API key or paid inference service is required. The Luau trainer updates our own student weights from those responses and measures next-byte loss on the fixed, checked-in `data/evaluation_pairs.json` benchmark. Evaluation prompts are intentionally excluded from teacher generation/training, making candidate-vs-incumbent comparisons repeatable.
+```bash
+python tools/bundle.py          # writes dist/AdaptAI.lua (single file, loadstring-ready)
+python tools/bundle.py --check  # fails if dist/AdaptAI.lua is stale
+python tools/verify_loadstring.py  # fails if the bundle needs require() or script.Parent
+python tools/bundle.py --check  # fails if the bundle is stale
+python -m unittest discover -s tests -v   # bundler tests + Lua runtime tests
+```
 
-The trainer only replaces `src/modules/neural_weights.lua` if the candidate improves held-out loss by at least 1%. It then rebuilds `dist/ChatMind.lua`, runs tests, and pushes the weights and bundle directly to `main`. The scheduled workflow downloads and runs the teacher automatically; a non-improving or failed candidate never replaces the production checkpoint.
+The runtime tests run the bundled script in a real Lua runtime with Roblox APIs
+stubbed (`tests/runtime/`). They need `pip install lupa` and are skipped without it.
 
-The promotion gate is an initial engineering safeguard, **not yet proof of conversational quality**. The in-script Clear button removes the visible transcript without deleting the saved session history. The model is byte-level and small; we still need broader prompt benchmarks and Roblox runtime measurements before treating it as a useful standalone assistant.
+Run it in your executor with:
 
-## Action triggers
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/TheStrongestOfTomorrow/Neural-Network-LUAU/arena/b4beafc2-neural-network-luau/dist/AdaptAI.lua"))()
+```
 
-- Pull requests targeting `main` run Python bundler tests, a Lune neural smoke test, and a bundle build.
-- Pushes to `main` that change source, tools, tests, prompts, or the distillation workflow run the distillation/build workflow.
-- Scheduled distillation runs occur Sunday and Monday at 00:00 UTC.
-- README-only and unrelated file changes do not trigger these workflows.
+Or paste the contents of `dist/AdaptAI.lua`. Edit `src/` only; the bundle is generated and CI publishes it as the `AdaptAI` artifact.
 
-Generated model weights, teacher responses, and local training artifacts are ignored by Git unless the trainer promotes weights. The generated `dist/` bundle is committed only by the workflow when it changes.
+Note: the `HttpGet` line only downloads the file. Once it runs, the script is offline and makes no HTTP requests. The URL points at this branch until the change is merged; after that, use the `main` path.
+
+## Controls
+
+| Key / command | Action |
+|---|---|
+| `G` | Observer on/off |
+| `H` | Ghost replay on/off |
+| `K` | Curious clone on/off |
+| `F` | Reclaim control |
+| `J` | Show/hide panel |
+| `/adapt observe\|stop\|clone\|ghost\|lend\|reclaim\|pause\|save\|tokens\|scan\|triggers\|status\|help` | Chat commands |
+
+## Gates
+
+- Clone and Ghost/Lend need confidence of at least 25% for the place (learned from recorded sessions).
+- Remote and prompt triggers only replay at 40% trigger confidence.
+- Optional per-frame work is skipped when the frame budget (2 ms) is spent.
+
+## Status
+
+Phase 1 (learning core + brain manager) is modular and tested. The talking/chat layer is the next phase.
+The `ChatMind/` folder and `ChatMind (1).lua` are older, unused scripts kept for reference. The ChatMind talking-bot modules have been replaced by the Adaptivity modules.

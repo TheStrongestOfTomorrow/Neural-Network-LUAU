@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("chatmind_bundle", ROOT / "tools" / "bundle.py")
+SPEC = importlib.util.spec_from_file_location("adaptivity_bundle", ROOT / "tools" / "bundle.py")
 bundler = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(bundler)
@@ -23,8 +23,8 @@ class BundleTests(unittest.TestCase):
     def test_bundle_rewrites_runtime_module_paths(self):
         output = bundler.build()
         self.assertNotIn("require(script.Parent", output)
-        self.assertIn('__require("modules/models")', output)
-        self.assertIn('__require("modules/utils")', output)
+        self.assertIn('__require("modules/core")', output)
+        self.assertIn('__require("modules/brain")', output)
 
     def test_all_source_requires_resolve(self):
         for path in [*bundler.module_files().values(), ROOT / "src" / "main.client.lua"]:

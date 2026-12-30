@@ -1,3 +1,0 @@
-# CPU-only offline teacher inference for GitHub Actions.
-transformers==4.48.3
-safetensors==0.5.3
