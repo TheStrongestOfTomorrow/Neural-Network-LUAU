@@ -118,17 +118,20 @@ function Commands.bind()
 		end)
 	end
 
-	-- UI clicks while observing feed the ui_click learner.
-	Core.UserInput.InputBegan:Connect(function(i, gp)
-		if gp or not Observer.active then
+	-- GUI presses while observing: any game button under the pointer is learned.
+	-- gameProcessed is ignored on purpose: a button press is usually "handled" by the
+	-- game, and that handled press is exactly the one we want to learn.
+	Core.UserInput.InputBegan:Connect(function(i)
+		if not Observer.active then
 			return
 		end
 		if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then
 			return
 		end
-		local _, hrp = Core.char()
-		if hrp then
-			Observer.record("ui_click", hrp.Position)
+		local m = Core.UserInput:GetMouseLocation()
+		local btn = Core.guiButtonAt(m.X, m.Y)
+		if btn then
+			Observer.recordPress(btn)
 		end
 	end)
 end

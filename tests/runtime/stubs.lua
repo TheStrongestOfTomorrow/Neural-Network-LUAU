@@ -57,8 +57,25 @@ Inst.__index = function(t, k)
 			end
 		end
 	end
-	if k == "GetChildren" or k == "GetDescendants" then
+	if k == "GetChildren" then
 		return function(self) local o = {} for _, c in ipairs(rawget(self, "_children")) do o[#o+1] = c end return o end
+	end
+	if k == "GetDescendants" then
+		return function(self)
+			local o = {}
+			local function walk(node)
+				for _, c in ipairs(rawget(node, "_children")) do
+					o[#o+1] = c
+					walk(c)
+				end
+			end
+			walk(self)
+			return o
+		end
+	end
+	if k == "GetGuiObjectsAtPosition" then
+		-- Tests set __guiHits to the objects under the pointer (topmost first).
+		return function() return __guiHits or {} end
 	end
 	if k == "IsA" then
 		return function(self, cls)
@@ -66,14 +83,22 @@ Inst.__index = function(t, k)
 			return self.ClassName == cls
 		end
 	end
-	if k == "FindFirstChild" or k == "FindFirstChildOfClass" or k == "FindFirstChildWhichIsA" then
+	if k == "FindFirstChild" then
+		return function(self, name)
+			for _, c in ipairs(rawget(self, "_children")) do
+				if c.Name == name then return c end
+			end
+			return nil
+		end
+	end
+	if k == "FindFirstChildOfClass" or k == "FindFirstChildWhichIsA" then
 		return function() return nil end
 	end
 	if k == "WaitForChild" then return function(self) return self end end
 	if k == "GetPlayers" then return function() return {} end end
-	if type(k) == "string" and (k:match("Click$") or k:match("Began$") or k:match("Ended$")
+	if type(k) == "string" and (k:match("Click$") or k:match("Activated$") or k:match("Began$") or k:match("Ended$")
 		or k:match("Changed$") or k:match("Triggered$") or k:match("Chatted$")) then
-		return { Connect = function(self, fn) return { Disconnect = function() end, fn = fn } end }
+		return { name = k, owner = t, Connect = function(self, fn) return { Disconnect = function() end, fn = fn } end }
 	end
 	return nil
 end
@@ -106,6 +131,12 @@ local localPlayer = makeService("Player", { UserId = 1, Name = "Tester" })
 localPlayer._props.Character = nil
 Players = makeService("Players", { LocalPlayer = localPlayer })
 UserInput = makeService("UserInputService", { TouchEnabled = false, KeyboardEnabled = true })
+UserInput.GetMouseLocation = function(self) return { X = 0, Y = 0 } end
+UserInput.InputBegan = { Connect = function(self, fn)
+	__inputBegan = __inputBegan or {}
+	table.insert(__inputBegan, fn)
+	return { Disconnect = function() end }
+end }
 local heartbeat = { Connect = function(self, fn) __heartbeat = fn return { Disconnect = function() end } end }
 RunService = makeService("RunService", { Heartbeat = heartbeat })
 local json = {}
@@ -143,3 +174,7 @@ delfile = __py_delfile
 listfiles = __py_listfiles
 hookfunction = nil
 gcinfo = nil
+__fired = {}
+firesignal = function(sig)
+	table.insert(__fired, { name = sig.name, owner = sig.owner })
+end

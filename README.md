@@ -7,6 +7,16 @@ patterns per place, and replays what it learned once confidence is high enough.
 - **Offline.** No HTTP calls, no API keys, nothing leaves the machine.
 - **Per-place memory** saved as JSON through the executor file API.
 
+## Learning GUI buttons
+
+While observing, every game button you press is recorded by its path (for example `Shop/Main/Buy`). For about 0.6 seconds after the press, the brain watches what it did:
+
+- panels that **opened** or **closed**, and text that **changed** (for example `Gold: 10` → `Gold: 20`)
+- **remotes** that fired (only when the executor supports `hookfunction`)
+- how far **you moved** during that time
+
+Replay presses the same button again by its path, through `firesignal` on its click events, or a real mouse click if `firesignal` is missing. Buttons in our own panel are never learned.
+
 ## Brains
 
 Every game can have **many brains**. Each brain is one saved memory, and every brain is kept until you delete it.
@@ -33,7 +43,7 @@ src/modules/core.lua       shared state, tokens, executor file wrappers (leaf)
 src/modules/perf.lua       measured FPS -> quality tier, frame budget, spatial hash
 src/modules/learning.lua   quadratic reinforce / confidence / spatial math
 src/modules/brain.lua      per-place persistence, confidence recalculation, mental map
-src/modules/observer.lua   learns movement, sprints, jumps, UI clicks
+src/modules/observer.lua   learns movement, sprints, jumps, and GUI button presses with their effects
 src/modules/insight.lua    macros (action bigrams), novelty anomalies, urgency, goals
 src/modules/clone.lua      curious clone: explores known places, learns crowd movement
 src/modules/ghost.lua      confidence-gated replay: ghost body or Lend (your character)
@@ -41,7 +51,7 @@ src/modules/sense.lua      raycast vision, workspace scanner, trigger learner
 src/modules/theme.lua      light / dark palettes
 src/modules/ui.lua         tabbed panel: Home, Brains, Tune, Settings (draggable, resizable)
 src/modules/optimize.lua   optimizers: Standard, Effective params, Mixture of experts, Compact memory
-src/modules/commands.lua   hotkeys, /adapt chat commands, UI-click learning
+src/modules/commands.lua   hotkeys, /adapt chat commands, GUI-press learning
 ```
 
 ## Build
@@ -60,7 +70,7 @@ stubbed (`tests/runtime/`). They need `pip install lupa` and are skipped without
 Run it in your executor with:
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/TheStrongestOfTomorrow/Neural-Network-LUAU/arena/b4beafc2-neural-network-luau/dist/AdaptAI.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/TheStrongestOfTomorrow/Neural-Network-LUAU/main/dist/AdaptAI.lua"))()
 ```
 
 Or paste the contents of `dist/AdaptAI.lua`. Edit `src/` only; the bundle is generated and CI publishes it as the `AdaptAI` artifact.

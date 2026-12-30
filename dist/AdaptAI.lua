@@ -1009,17 +1009,20 @@ function Commands.bind()
 		end)
 	end
 
-	-- UI clicks while observing feed the ui_click learner.
-	Core.UserInput.InputBegan:Connect(function(i, gp)
-		if gp or not Observer.active then
+	-- GUI presses while observing: any game button under the pointer is learned.
+	-- gameProcessed is ignored on purpose: a button press is usually "handled" by the
+	-- game, and that handled press is exactly the one we want to learn.
+	Core.UserInput.InputBegan:Connect(function(i)
+		if not Observer.active then
 			return
 		end
 		if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then
 			return
 		end
-		local _, hrp = Core.char()
-		if hrp then
-			Observer.record("ui_click", hrp.Position)
+		local m = Core.UserInput:GetMouseLocation()
+		local btn = Core.guiButtonAt(m.X, m.Y)
+		if btn then
+			Observer.recordPress(btn)
 		end
 	end)
 end
@@ -1233,6 +1236,150 @@ function Core.Exec.delete(path)
 	end
 end
 
+-- ============================================================
+-- GUI buttons: find, identify, and press any button the game shows.
+-- A button is identified by its path from PlayerGui ("Shop/Main/Buy"),
+-- so the same button can be found again in a later session.
+-- ============================================================
+
+local OWN_GUI = "AdaptivityAIGUI"
+
+-- True when the instance sits inside this script's own panel.
+function Core.isOwnGui(inst)
+	local cur = inst
+	while cur do
+		if cur.Name == OWN_GUI then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+-- "Shop/Main/Buy" from PlayerGui down to the instance.
+function Core.instPath(inst)
+	local parts = {}
+	local cur = inst
+	while cur and cur ~= Core.PlayerGui do
+		table.insert(parts, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return table.concat(parts, "/")
+end
+
+-- The button at the path, or nil. Only buttons are returned.
+function Core.findButton(path)
+	if type(path) ~= "string" or path == "" then
+		return nil
+	end
+	local cur = Core.PlayerGui
+	for seg in string.gmatch(path, "[^/]+") do
+		cur = cur and cur:FindFirstChild(seg)
+	end
+	if cur and (cur:IsA("TextButton") or cur:IsA("ImageButton")) then
+		return cur
+	end
+	return nil
+end
+
+-- The topmost visible game button under a screen point, ignoring this panel.
+function Core.guiButtonAt(x, y)
+	local ok, list = pcall(function()
+		return Core.PlayerGui:GetGuiObjectsAtPosition(x, y)
+	end)
+	if not ok or type(list) ~= "table" then
+		return nil
+	end
+	for _, g in ipairs(list) do
+		if (g:IsA("TextButton") or g:IsA("ImageButton")) and g.Visible and not Core.isOwnGui(g) then
+			return g
+		end
+	end
+	return nil
+end
+
+-- Press a button the way a player would. Prefers the executor's firesignal,
+-- which runs the game's own click handlers. Falls back to a real mouse click
+-- at the button's centre when firesignal is not available.
+function Core.pressButton(btn)
+	if not btn then
+		return false
+	end
+	if type(firesignal) == "function" then
+		local fired = false
+		for _, name in ipairs({ "MouseButton1Click", "Activated" }) do
+			local ok, sig = pcall(function()
+				return btn[name]
+			end)
+			if ok and sig and pcall(firesignal, sig) then
+				fired = true
+			end
+		end
+		if fired then
+			return true
+		end
+	end
+	local ok = pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
+		local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
+		vim:SendMouseButtonEvent(x, y, 0, true, game, 0)
+		task.spawn(function()
+			task.wait(0.05)
+			vim:SendMouseButtonEvent(x, y, 0, false, game, 0)
+		end)
+	end)
+	return ok
+end
+
+-- Snapshot of what the player can see: path -> text ("" for non-text objects).
+-- Capped so one snapshot stays cheap even in very large UIs.
+function Core.guiSnapshot()
+	local snap, n = {}, 0
+	local ok, list = pcall(function()
+		return Core.PlayerGui:GetDescendants()
+	end)
+	if not ok or type(list) ~= "table" then
+		return snap
+	end
+	for _, g in ipairs(list) do
+		if n >= 400 then
+			break
+		end
+		if g:IsA("GuiObject") and g.Visible and not Core.isOwnGui(g) then
+			n += 1
+			local text = ""
+			if g:IsA("TextLabel") or g:IsA("TextButton") then
+				text = g.Text or ""
+			end
+			snap[Core.instPath(g)] = text
+		end
+	end
+	return snap
+end
+
+-- What changed between two snapshots: panels that opened or closed, and text that changed.
+function Core.guiDiff(before, after)
+	local d = { opened = {}, closed = {}, changed = {} }
+	for p, t in pairs(after) do
+		local was = before[p]
+		if was == nil then
+			table.insert(d.opened, p)
+		elseif was ~= t and t ~= "" then
+			table.insert(d.changed, p .. " -> " .. t)
+		end
+	end
+	for p in pairs(before) do
+		if after[p] == nil then
+			table.insert(d.closed, p)
+		end
+	end
+	table.sort(d.opened)
+	table.sort(d.closed)
+	table.sort(d.changed)
+	return d
+end
+
 return Core
 end
 
@@ -1253,6 +1400,14 @@ local AI = Core.AI
 local MIN_CONF = 25
 
 local function apply(a)
+	if a.type == "ui_click" then
+		-- Press the same button again. Nothing happens if it is not on screen now.
+		local btn = a.data and Core.findButton(a.data.path)
+		if btn then
+			Core.pressButton(btn)
+		end
+		return
+	end
 	if not a.data then
 		return
 	end
@@ -1497,6 +1652,7 @@ __factories["modules/observer"] = function()
 local Core = __require("modules/core")
 local Brain = __require("modules/brain")
 local Insight = __require("modules/insight")
+local Sense = __require("modules/sense")
 
 local Observer = { active = false, sess = nil, lastPos = Vector3.zero, acc = 0, wasAir = false }
 
@@ -1505,6 +1661,8 @@ local AI = Core.AI
 local SAMPLE = 0.15 -- seconds between samples
 local MOVE_MIN = 2 -- studs per sample that count as movement
 local SPRINT_SPEED = 20 -- studs per second that count as a sprint
+local EFFECT_WINDOW = 0.6 -- seconds after a press to watch what it changed
+local LIST_CAP = 8 -- max entries kept per effect list
 
 function Observer.start()
 	if Observer.active then
@@ -1535,6 +1693,7 @@ function Observer.stop()
 	if AI.mode == "observing" then
 		AI.mode = "idle"
 	end
+	Observer.finishEffect()
 	local pl = Brain.ensurePlace()
 	if Observer.sess and #Observer.sess.actions > 2 then
 		table.insert(pl.sess, Observer.sess)
@@ -1564,16 +1723,76 @@ function Observer.record(act, pos, data)
 	if not d and pos then
 		d = { x = pos.X, y = pos.Y, z = pos.Z }
 	end
-	s.actions[#s.actions + 1] = { type = act, t = os.clock() - s.start, data = d }
+	local entry = { type = act, t = os.clock() - s.start, data = d }
+	s.actions[#s.actions + 1] = entry
 	if act == "move" and pos then
 		Brain.mark(pos, "visited")
 	end
 	Insight.onAction(act)
+	return entry
+end
+-- A GUI button was pressed. Record the press, then (after EFFECT_WINDOW) what it
+-- did: panels that opened or closed, text that changed, remotes that fired, and
+-- how far the player moved while it happened.
+function Observer.recordPress(btn)
+	if not Observer.sess then
+		return
+	end
+	Observer.finishEffect() -- close out the previous press first
+	local entry = Observer.record("ui_click", nil, { path = Core.instPath(btn), text = btn.Text or "" })
+	if not entry then
+		return
+	end
+	local _, hrp = Core.char()
+	Observer.pending = {
+		act = entry,
+		before = Core.guiSnapshot(),
+		pos = hrp and hrp.Position or nil,
+		t0 = os.clock(),
+	}
+end
+
+function Observer.finishEffect()
+	local p = Observer.pending
+	if not p then
+		return
+	end
+	Observer.pending = nil
+	local d = Core.guiDiff(p.before, Core.guiSnapshot())
+	local _, hrp = Core.char()
+	local moved = 0
+	if hrp and p.pos then
+		moved = math.floor((hrp.Position - p.pos).Magnitude + 0.5)
+	end
+	local remotes = {}
+	for key, e in pairs(Sense.Logic.learned) do
+		if key:sub(1, 7) == "remote_" and e.lastSeen and e.lastSeen >= p.t0 then
+			table.insert(remotes, key:sub(8))
+		end
+	end
+	table.sort(remotes)
+	local function cap(list)
+		local out = {}
+		for i = 1, math.min(#list, LIST_CAP) do
+			out[i] = list[i]
+		end
+		return out
+	end
+	p.act.data.effect = {
+		opened = cap(d.opened),
+		closed = cap(d.closed),
+		changed = cap(d.changed),
+		remotes = cap(remotes),
+		moved = moved,
+	}
 end
 
 function Observer.tick(dt)
 	if not Observer.active then
 		return
+	end
+	if Observer.pending and os.clock() - Observer.pending.t0 >= EFFECT_WINDOW then
+		Observer.finishEffect()
 	end
 	Observer.acc += dt
 	if Observer.acc < SAMPLE then
