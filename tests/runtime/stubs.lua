@@ -92,11 +92,24 @@ Inst.__index = function(t, k)
 		end
 	end
 	if k == "FindFirstChildOfClass" or k == "FindFirstChildWhichIsA" then
-		return function() return nil end
+		return function(self, cls)
+			for _, c in ipairs(rawget(self, "_children")) do
+				if c.ClassName == cls then return c end
+			end
+			return nil
+		end
 	end
 	if k == "WaitForChild" then return function(self) return self end end
 	if k == "GetPlayers" then return function() return {} end end
-	if type(k) == "string" and (k:match("Click$") or k:match("Activated$") or k:match("Began$") or k:match("Ended$")
+	if k == "Touched" then
+		-- Tests fire touches through __touchFns[part](other).
+		return { owner = t, Connect = function(self, fn)
+			__touchFns = __touchFns or {}
+			__touchFns[self.owner] = fn
+			return { Disconnect = function() end }
+		end }
+	end
+	if type(k) == "string" and (k:match("Click$") or k:match("Activated$") or k:match("Added$") or k:match("Began$") or k:match("Ended$")
 		or k:match("Changed$") or k:match("Triggered$") or k:match("Chatted$")) then
 		return { name = k, owner = t, Connect = function(self, fn) return { Disconnect = function() end, fn = fn } end }
 	end
@@ -157,7 +170,7 @@ local services = {
 	ReplicatedStorage = makeService("ReplicatedStorage"),
 }
 game = { PlaceId = 111, GetService = function(self, n) return services[n] end }
-workspace = makeService("Workspace")
+workspace = makeService("Workspace", { Name = "Workspace" })
 workspace.Raycast = function() return nil end
 Players.GetPlayers = function() return {} end
 

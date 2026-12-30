@@ -1,5 +1,6 @@
 -- observer.lua
--- Learns from the local player: movement, sprints, jumps, and UI clicks.
+-- Learns from the local player: movement, sprints, jumps, keys, GUI presses,
+-- and the world parts the character touches (with what each one did).
 -- Every observed action goes through Observer.record, the single funnel.
 
 local Core = require(script.Parent.core)
@@ -16,6 +17,10 @@ local MOVE_MIN = 2 -- studs per sample that count as movement
 local SPRINT_SPEED = 20 -- studs per second that count as a sprint
 local EFFECT_WINDOW = 0.6 -- seconds after a press to watch what it changed
 local LIST_CAP = 8 -- max entries kept per effect list
+local TOUCH_COOLDOWN = 1.5 -- seconds before the same part is learned again
+
+-- Weak keys: a part that is destroyed does not stay in memory here.
+Observer.lastTouch = setmetatable({}, { __mode = "k" })
 
 function Observer.start()
 	if Observer.active then
@@ -34,6 +39,18 @@ function Observer.start()
 	if hrp then
 		Observer.lastPos = hrp.Position
 	end
+	Observer.bindTouch()
+	Observer.charConn = Core.LocalPlayer.CharacterAdded:Connect(function()
+		task.spawn(function()
+			local c = Core.LocalPlayer.Character
+			if c then
+				c:WaitForChild("HumanoidRootPart")
+			end
+			if Observer.active then
+				Observer.bindTouch()
+			end
+		end)
+	end)
 	Core.toast("👁 Observer ON (learning from you)")
 end
 
@@ -47,6 +64,9 @@ function Observer.stop()
 		AI.mode = "idle"
 	end
 	Observer.finishEffect()
+	Observer.disconnect(Observer.touchConn)
+	Observer.disconnect(Observer.charConn)
+	Observer.touchConn, Observer.charConn = nil, nil
 	local pl = Brain.ensurePlace()
 	if Observer.sess and #Observer.sess.actions > 2 then
 		table.insert(pl.sess, Observer.sess)
@@ -97,7 +117,20 @@ end
 
 -- Start watching what an action does. Clicks and keys replace an open watch
 -- (they are rare); jumps wait for the open watch to finish (they are frequent).
-local function watch(entry, replace)
+-- A world part's state, for learning what touching it did.
+local function partState(part)
+	if not part then
+		return nil
+	end
+	return {
+		exists = part.Parent ~= nil,
+		transparency = part.Transparency,
+		canCollide = part.CanCollide,
+		pos = part.Position,
+	}
+end
+
+local function watch(entry, replace, part)
 	if Observer.pending and not replace then
 		return
 	end
@@ -108,7 +141,66 @@ local function watch(entry, replace)
 		before = snapshot(),
 		pos = hrp and hrp.Position or nil,
 		t0 = os.clock(),
+		part = part,
+		partBefore = partState(part),
 	}
+end
+
+function Observer.disconnect(conn)
+	if conn then
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+end
+
+-- Listen for the character touching things. Rebound after every respawn.
+function Observer.bindTouch()
+	Observer.disconnect(Observer.touchConn)
+	Observer.touchConn = nil
+	local _, hrp = Core.char()
+	if hrp then
+		Observer.touchConn = hrp.Touched:Connect(Observer.onTouch)
+	end
+end
+
+-- The character touched a world part. Its own parts and terrain are not learned.
+function Observer.onTouch(other)
+	if not Observer.active or not Observer.sess or not other then
+		return
+	end
+	local char = Core.LocalPlayer.Character
+	local cur = other
+	while cur do
+		if cur == char then
+			return
+		end
+		cur = cur.Parent
+	end
+	if other.ClassName == "Terrain" then
+		return
+	end
+	local p = other.Position
+	if not p then
+		return
+	end
+	local now = os.clock()
+	local last = Observer.lastTouch[other]
+	if last and now - last < TOUCH_COOLDOWN then
+		return
+	end
+	Observer.lastTouch[other] = now
+	local entry = Observer.record("touch", nil, {
+		path = Core.worldPath(other),
+		name = other.Name,
+		class = other.ClassName,
+		x = p.X,
+		y = p.Y,
+		z = p.Z,
+	})
+	if entry then
+		watch(entry, false, other)
+	end
 end
 
 -- A GUI button was pressed: record it, then watch what it does.
@@ -185,6 +277,30 @@ function Observer.finishEffect()
 	}
 	if p.before.health and now.health and p.before.health ~= now.health then
 		effect.health = now.health - p.before.health
+	end
+
+	-- The touched part: gone (picked up), hidden, opened (no longer collides), or moved (door).
+	if p.part and p.partBefore then
+		local b, a = p.partBefore, partState(p.part)
+		local fx = {}
+		if b.exists and not a.exists then
+			fx.gone = true
+		end
+		if a.exists and b.transparency ~= a.transparency then
+			fx.transparency = tostring(b.transparency) .. " -> " .. tostring(a.transparency)
+		end
+		if b.canCollide ~= a.canCollide then
+			fx.canCollide = tostring(b.canCollide) .. " -> " .. tostring(a.canCollide)
+		end
+		if b.pos and a.pos then
+			local d = math.floor((a.pos - b.pos).Magnitude + 0.5)
+			if d > 0 then
+				fx.moved = d
+			end
+		end
+		if next(fx) ~= nil then
+			effect.part = fx
+		end
 	end
 	p.act.data.effect = effect
 end

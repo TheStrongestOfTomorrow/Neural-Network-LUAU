@@ -19,7 +19,18 @@ While observing, the brain records what you do and what it changes. Each action 
 
 Replay presses the same button again by its path, through `firesignal` on its click events, or a real mouse click if `firesignal` is missing. Keys replay through `VirtualInputManager`, but only in lend mode, since they move your real character. Buttons in our own panel and this script's hotkeys are never learned.
 
-Not learned yet: movement's effect on the world (touching parts, doors, pickups), and anything the game shows only in 3D.
+Touching world parts is learned too (see below). Not learned yet: parts that change on their own (moving platforms, timers).
+
+## Touching world parts
+
+While observing, every world part the character touches is recorded by its path (for example `Workspace/Coins/Coin1`) with its position. The same 0.6-second watch then records what touching it did:
+
+- **gone**: the part disappeared (a pickup)
+- **transparency** or **canCollide** changed (a door or a hidden part)
+- **moved**: the part moved, in studs (a moving door or platform)
+- the stats and panels that changed in the same window
+
+Replay walks the character to the part's current position, or to where it was if the part is gone, so the game's own `Touched` event fires. Your own body is never learned. A part touched again within 1.5 seconds is not learned twice.
 
 ## Brains
 
@@ -79,7 +90,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/TheStrongestOfTomorro
 
 Or paste the contents of `dist/AdaptAI.lua`. Edit `src/` only; the bundle is generated and CI publishes it as the `AdaptAI` artifact.
 
-Note: the `HttpGet` line only downloads the file. Once it runs, the script is offline and makes no HTTP requests. The URL points at this branch until the change is merged; after that, use the `main` path.
+Note: the `HttpGet` line only downloads the file. Once it runs, the script is offline and makes no HTTP requests. The URL points at `main`.
 
 ## Controls
 

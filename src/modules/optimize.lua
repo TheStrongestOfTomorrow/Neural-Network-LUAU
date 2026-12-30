@@ -39,7 +39,7 @@ Optimize.METHODS = {
 Optimize.EXPERT_ORDER = { "movement", "interact", "explore" }
 Optimize.EXPERTS = {
 	movement = { move = true, sprint = true, jump = true },
-	interact = { ui_click = true },
+	interact = { ui_click = true, touch = true },
 	explore = { curious_move = true, crowd_move = true },
 }
 

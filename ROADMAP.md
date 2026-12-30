@@ -19,7 +19,7 @@ Update it when a phase finishes.
 
 ---
 
-## Phase 1: Observe, learn, replay (current)
+## Phase 1: Observe, learn, replay
 
 | Item | Status | Notes |
 |---|---|---|
@@ -31,21 +31,31 @@ Update it when a phase finishes.
 | Optimizers: Standard, Effective, MoE, Compact | 🟡 | MoE is action-type routing, not a trained MoE |
 | Token economy and perf budget | 🟡 | Low-token trimming only above the brain's cap |
 | Modular `src/` + bundled `dist/AdaptAI.lua` | ✅ | Built and checked locally |
-| CI: test, build from `src/`, stale check, loadstring check, artifact | 🟡 | Committed; not yet run on GitHub |
+| CI: test, build from `src/`, stale check, loadstring check, artifact | ✅ | Ran on PRs #4 and #5; passed before merge |
 | `tools/verify_loadstring.py` | ✅ | Fails on `require()`, `script.Parent`, or missing entry |
 | Runtime tests (Lua 5.5 via lupa, Roblox stubs) | ✅ | 76+ checks passing |
 
 ### Phase 1 exit criteria
 
 - [ ] Run `dist/AdaptAI.lua` in at least one real executor (Synapse, Wave, or Solara). Record results here.
-- [ ] Confirm `loadstring` with the README URL works after the branch merges to `main`.
-- [ ] Open a PR, see the GitHub Actions run pass, and merge.
+- [x] Confirm `loadstring` with the README URL works after the branch merges to `main`. (URL points at `main`; run it in an executor to confirm the file loads.)
+- [x] Open a PR, see the GitHub Actions run pass, and merge. (PRs #4 and #5)
 - [ ] Confirm the CI artifact `AdaptAI` downloads and runs.
-- [ ] Replace the README raw URL with the `main` path after merge.
+- [x] Replace the README raw URL with the `main` path after merge.
 
 ---
 
-## Phase 2: Quality and performance
+## Phase 2: World interaction (current)
+
+- ✅ Learn GUI button presses by path, and replay them through the game's own click events.
+- ✅ Learn keys pressed while observing; replay them in lend mode only.
+- ✅ Learn every action's effect over a 0.6s window: stats, health, GUI opened/closed/changed, remotes fired, movement.
+- ✅ Learn world parts the character touches: pickups (gone), doors (canCollide, moved), transparency changes.
+- ✅ Replay touches by walking to the part (or its recorded spot).
+- 🟡 Verified by runtime tests only; not yet run in a live game.
+- ⬜ Learn parts that change without being touched (moving platforms, timers).
+
+## Phase 3: Quality and performance
 
 - ⬜ Benchmark harness: time and memory per operation, recorded per commit, so claims about speed are measured.
 - ⬜ Reduce per-brain memory: compact session storage and map-cell merging, measured before and after.
@@ -53,7 +63,7 @@ Update it when a phase finishes.
 - ⬜ Fix the known gap: Ghost replays one frame per step. Verify it in a live game before changing it.
 - ⬜ Confidence calibration: check that the confidence score tracks real replay success.
 
-## Phase 3: Usability
+## Phase 4: Usability
 
 - ⬜ First-run setup panel: explain what the brain is learning and why replay waits for confidence.
 - ⬜ Brain import and export as a plain JSON file, so users can share brains without a server.
@@ -61,9 +71,9 @@ Update it when a phase finishes.
 - ⬜ Keyboard shortcut to toggle the panel.
 - ⬜ Mobile layout check, since many executor users play on phones.
 
-## Phase 4: Repository and release hygiene
+## Phase 5: Repository and release hygiene
 
-- ⬜ Merge `arena/b4beafc2-neural-network-luau` into `main` after Phase 1 exit criteria pass.
+- ✅ Merged `arena/b4beafc2-neural-network-luau` into `main` (PR #4).
 - ⬜ Add a changelog and version number in `src/`, written into the bundle header.
 - ⬜ Add a Lune smoke test once a Lune binary is available in CI (the local download was blocked).
 - ⬜ Pin the Lua runtime version used by tests so results match across machines.

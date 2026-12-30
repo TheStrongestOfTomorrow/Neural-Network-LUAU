@@ -375,4 +375,36 @@ function Core.pressKey(name)
 	end)
 end
 
+-- "Workspace/Coins/Coin1" from the game root down to the instance.
+function Core.worldPath(inst)
+	local parts = {}
+	local cur = inst
+	while cur and cur ~= game do
+		table.insert(parts, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return table.concat(parts, "/")
+end
+
+-- The world instance at a path made by worldPath, or nil if it is gone.
+function Core.findWorld(path)
+	local segs = {}
+	for seg in string.gmatch(path or "", "[^/]+") do
+		table.insert(segs, seg)
+	end
+	if #segs == 0 then
+		return nil
+	end
+	local cur = workspace
+	for i, seg in ipairs(segs) do
+		if not (i == 1 and seg == "Workspace") then
+			cur = cur and cur:FindFirstChild(seg)
+		end
+	end
+	if cur == workspace then
+		return nil
+	end
+	return cur
+end
+
 return Core

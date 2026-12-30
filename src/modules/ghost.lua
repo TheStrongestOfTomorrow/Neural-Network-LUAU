@@ -42,6 +42,13 @@ local function apply(a)
 	if not hum then
 		return
 	end
+	if a.type == "touch" then
+		-- Walk to the part (or where it was) so the game's own Touched event fires.
+		local part = Core.findWorld(a.data.path)
+		local target = (part and part.Position) or Vector3.new(a.data.x, a.data.y, a.data.z)
+		hum:MoveTo(target)
+		return
+	end
 	local target = Vector3.new(a.data.x, a.data.y, a.data.z)
 	if a.type == "move" or a.type == "sprint" then
 		local speed = a.type == "sprint" and 24 or 16
