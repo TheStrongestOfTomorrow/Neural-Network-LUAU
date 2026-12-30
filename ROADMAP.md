@@ -45,41 +45,7 @@ Update it when a phase finishes.
 
 ---
 
-## Phase 2: Talking layer (next build)
-
-Goal: the brain talks back, using what it learned from chat and observed behavior.
-It generates replies; it does not just look them up.
-
-Design constraints:
-- No network calls. All generation runs locally in Luau.
-- Replies are long. Target 50–150 words per reply, configurable per brain.
-- Every candidate the brain considers is visible in the UI. The user can read the losers too.
-- The brain learns from what it sees. It should not repeat a fixed script.
-
-Planned work:
-1. ⬜ **Chat observer.** Capture in-game chat lines per brain, with a per-line token cost.
-2. ⬜ **Language model core.** An n-gram model over words with back-off smoothing, updated incrementally.
-   Chosen over a neural LM because it is cheap in memory and fast in Luau. Measure before adding anything bigger.
-3. ⬜ **Long-reply generator.** Sampling with a length budget and a repetition penalty, so replies do not loop.
-4. ⬜ **Candidate panel.** Generate N candidates per prompt (default 8). Show all of them with scores. The user picks, and the pick is learned.
-5. ⬜ **Preference learning.** A chosen candidate raises its n-gram weights; a rejected one lowers them, within limits.
-6. ⬜ **Context window.** Keep the last K chat lines per brain, with a hard memory cap.
-7. ⬜ **Talk UI.** A Talk tab with the prompt box, candidate list, pick button, and a "why" line for each score.
-8. ⬜ **Speed and memory budget.** Target: candidate generation under 50 ms on a mid-range device; under 5 MB per brain.
-
-Open decisions (to settle before building step 2):
-- Word-level or character-level n-grams. Word-level is smaller and reads better; character-level handles typos.
-- Where a reply's score comes from: model probability alone, or probability plus a learned preference term.
-
-Exit criteria:
-- [ ] A brain trained on 500 chat lines produces readable 50+ word replies.
-- [ ] All candidates appear in the UI with scores.
-- [ ] Picking a candidate measurably changes the next set of candidates.
-- [ ] Measured latency and memory are recorded here, not estimated.
-
----
-
-## Phase 3: Quality and performance
+## Phase 2: Quality and performance
 
 - ⬜ Benchmark harness: time and memory per operation, recorded per commit, so claims about speed are measured.
 - ⬜ Reduce per-brain memory: compact session storage and map-cell merging, measured before and after.
@@ -87,7 +53,7 @@ Exit criteria:
 - ⬜ Fix the known gap: Ghost replays one frame per step. Verify it in a live game before changing it.
 - ⬜ Confidence calibration: check that the confidence score tracks real replay success.
 
-## Phase 4: Usability
+## Phase 3: Usability
 
 - ⬜ First-run setup panel: explain what the brain is learning and why replay waits for confidence.
 - ⬜ Brain import and export as a plain JSON file, so users can share brains without a server.
@@ -95,7 +61,7 @@ Exit criteria:
 - ⬜ Keyboard shortcut to toggle the panel.
 - ⬜ Mobile layout check, since many executor users play on phones.
 
-## Phase 5: Repository and release hygiene
+## Phase 4: Repository and release hygiene
 
 - ⬜ Merge `arena/b4beafc2-neural-network-luau` into `main` after Phase 1 exit criteria pass.
 - ⬜ Add a changelog and version number in `src/`, written into the bundle header.
@@ -107,6 +73,7 @@ Exit criteria:
 ## Explicitly not planned
 
 - Studio plugin, Rojo project, or any server-side component.
+- A talking or chat-reply layer. Adaptivity AI is a learn-and-replay companion, not a chatbot.
 - A required HTTP service, or any API key.
 - A fixed table of premade replies as the reply source.
 - Shipping a large neural network inside the bundle.
