@@ -12,7 +12,8 @@ local UI = require(script.Parent.ui)
 local Commands = {}
 local AI = Core.AI
 
-local function reclaimAll()
+local function stopLearning()
+	Observer.stop()
 	Clone.stop()
 	Ghost.stop()
 end
@@ -42,13 +43,28 @@ local function handle(text)
 	elseif cmd == "lend" then
 		Ghost.toggle("lend")
 	elseif cmd == "reclaim" then
-		reclaimAll()
+		stopLearning()
 	elseif cmd == "pause" then
 		AI.paused = not AI.paused
 		Core.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
 	elseif cmd == "save" then
-		Brain.save()
-		Core.toast("💾 Saved")
+		if Brain.save() then
+			Core.toast("💾 Saved " .. Core.Brain.name)
+		else
+			Core.toast("⚠️ Load a brain first (Brains tab)")
+		end
+	elseif cmd == "brain" then
+		if Brain.isActive() then
+			Core.toast("🧠 " .. Core.Brain.name .. " (" .. Core.Brain.placeName .. ")")
+		else
+			Core.toast("No brain loaded. Open the 🧠 Brains tab.")
+		end
+	elseif cmd == "brains" then
+		Core.toast(#Brain.list() .. " brain(s) saved · open the 🧠 Brains tab")
+	elseif cmd == "unload" then
+		stopLearning()
+		Brain.unload()
+		Core.toast("⏏ Unloaded (saved)")
 	elseif cmd == "tokens" then
 		Core.toast(string.format("🪙 %d / %d", math.floor(Core.Tokens.cur), Core.Tokens.max))
 	elseif cmd == "scan" then
@@ -69,14 +85,14 @@ local function handle(text)
 		local pl = Brain.ensurePlace()
 		Core.toast(string.format("📊 %s · sess %d · conf %d%%", AI.mode, #pl.sess, math.floor(pl.conf.seq)))
 	else
-		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|tokens|scan|triggers|status")
+		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status")
 	end
 end
 
 function Commands.bind()
-	local keys = Core.Brain.cfg.keys
+	local keys = Core.Settings.keys
 
-	-- Chat commands (legacy chat). Pcall: the event may not exist on every game.
+	-- Chat commands. pcall: the event may not exist in every experience.
 	pcall(function()
 		Core.LocalPlayer.Chatted:Connect(handle)
 	end)
@@ -95,7 +111,7 @@ function Commands.bind()
 			elseif k == keys.clone then
 				Clone.toggle()
 			elseif k == keys.reclaim then
-				reclaimAll()
+				stopLearning()
 			elseif k == keys.gui then
 				UI.toggle()
 			end
@@ -104,7 +120,7 @@ function Commands.bind()
 
 	-- UI clicks while observing feed the ui_click learner.
 	Core.UserInput.InputBegan:Connect(function(i, gp)
-		if not gp or not Observer.active then
+		if gp or not Observer.active then
 			return
 		end
 		if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then

@@ -176,6 +176,10 @@ function C.tick(dt)
 end
 
 function C.start()
+	if not Brain.isActive() then
+		Core.toast("🧠 Load or create a brain first (Brains tab)")
+		return false
+	end
 	local pl = Brain.ensurePlace()
 	if #pl.sess == 0 then
 		Core.toast("⚠️ Observe first!")

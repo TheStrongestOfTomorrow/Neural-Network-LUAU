@@ -51,6 +51,10 @@ local function apply(a)
 end
 
 function G.start(mode)
+	if not Brain.isActive() then
+		Core.toast("🧠 Load or create a brain first (Brains tab)")
+		return false
+	end
 	local pl = Brain.ensurePlace()
 	local sess = bestSession(pl)
 	if not sess or #sess.actions == 0 then

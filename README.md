@@ -7,6 +7,23 @@ patterns per place, and replays what it learned once confidence is high enough.
 - **Offline.** No HTTP calls, no API keys, nothing leaves the machine.
 - **Per-place memory** saved as JSON through the executor file API.
 
+## Brains
+
+Every game can have **many brains**. Each brain is one saved memory, and every brain is kept until you delete it.
+
+- **🧠 Brains tab:** lists every saved brain with its game name, sessions, actions, confidence, and date. This game's brains are listed first. Tap **Load** to switch, **New brain** to start a fresh one for the current game, **Delete** (tap twice) to remove one.
+- **Nothing loads automatically.** On startup you pick a brain. Learning, Clone, and Ghost/Lend only run while a brain is loaded.
+- **Switching saves** the brain you leave, so no memory is lost.
+- **Older single-file brains** (`brain_<placeId>.json`) are imported once as separate brains. The old files are left untouched.
+
+Files (offline, in your executor workspace):
+
+```
+AdaptivityAI/settings.json      theme, token cap, keybinds
+AdaptivityAI/index.json         brain list (what the Brains tab shows)
+AdaptivityAI/brains/<id>.json   one brain's full memory
+```
+
 ## Layout
 
 ```
@@ -21,7 +38,7 @@ src/modules/clone.lua      curious clone: explores known places, learns crowd mo
 src/modules/ghost.lua      confidence-gated replay: ghost body or Lend (your character)
 src/modules/sense.lua      raycast vision, workspace scanner, trigger learner
 src/modules/theme.lua      light / dark palettes
-src/modules/ui.lua         draggable, resizable panel
+src/modules/ui.lua         tabbed panel: Home, Brains, Settings (draggable, resizable)
 src/modules/commands.lua   hotkeys, /adapt chat commands, UI-click learning
 ```
 
@@ -30,8 +47,11 @@ src/modules/commands.lua   hotkeys, /adapt chat commands, UI-click learning
 ```bash
 python tools/bundle.py          # writes executor/AdaptivityAI.lua (single file)
 python tools/bundle.py --check  # fails if the bundle is stale
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v   # bundler tests + Lua runtime tests
 ```
+
+The runtime tests run the bundled script in a real Lua runtime with Roblox APIs
+stubbed (`tests/runtime/`). They need `pip install lupa` and are skipped without it.
 
 Run `executor/AdaptivityAI.lua` in your executor. Edit `src/` only; the bundle is generated.
 
@@ -43,7 +63,7 @@ Run `executor/AdaptivityAI.lua` in your executor. Edit `src/` only; the bundle i
 | `H` | Ghost replay on/off |
 | `K` | Curious clone on/off |
 | `F` | Reclaim control |
-| `J` | Show/hide GUI |
+| `J` | Show/hide panel |
 | `/adapt observe\|stop\|clone\|ghost\|lend\|reclaim\|pause\|save\|tokens\|scan\|triggers\|status\|help` | Chat commands |
 
 ## Gates
@@ -54,5 +74,5 @@ Run `executor/AdaptivityAI.lua` in your executor. Edit `src/` only; the bundle i
 
 ## Status
 
-Phase 1 (learning core) is modular. The talking/chat layer is the next phase.
+Phase 1 (learning core + brain manager) is modular and tested. The talking/chat layer is the next phase.
 The `ChatMind/` folder and `ChatMind (1).lua` are older, unused scripts kept for reference.

@@ -16,8 +16,17 @@ end
 
 __factories["modules/brain"] = function()
 -- brain.lua
--- Persistent memory: one JSON brain per place, stored through executor file APIs.
--- Offline by design: no HTTP, no keys, nothing leaves the machine.
+-- Brain manager. A brain is one saved memory. A game can have many brains,
+-- and every brain is kept until you delete it. Nothing loads automatically:
+-- you pick a brain in the Brains tab. Learning and replay need a loaded brain.
+--
+-- Disk layout (executor workspace, offline):
+--   AdaptivityAI/settings.json      theme, token cap, keybinds
+--   AdaptivityAI/index.json         brain list (metadata shown in the UI)
+--   AdaptivityAI/brains/<id>.json   one brain's full memory
+
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local Core = __require("modules/core")
 local Learning = __require("modules/learning")
@@ -25,46 +34,416 @@ local Perf = __require("modules/perf")
 
 local Brain = {}
 
-local DIR = "AdaptivityAI"
-local MENTAL_CAP = 2000 -- max mental-map cells kept per place
-local pid = tostring(game.PlaceId)
-Brain.pid = pid
+local ROOT = "AdaptivityAI"
+local DIR = ROOT .. "/brains"
+local INDEX = ROOT .. "/index.json"
+local SETTINGS = ROOT .. "/settings.json"
+local MENTAL_CAP = 2000 -- max mental-map cells kept per brain
+local PID = tostring(game.PlaceId)
 
-local function placeName()
+-- ============================================================
+-- Helpers
+-- ============================================================
+
+local function encode(v)
+	local ok, s = pcall(HttpService.JSONEncode, HttpService, v)
+	if ok then
+		return s
+	end
+	return nil
+end
+
+local function decode(s)
+	if type(s) ~= "string" or s == "" then
+		return nil
+	end
+	local ok, v = pcall(HttpService.JSONDecode, HttpService, s)
+	if ok and type(v) == "table" then
+		return v
+	end
+	return nil
+end
+
+local function readJson(path)
+	if not Core.Exec.isFile(path) then
+		return nil
+	end
+	return decode(Core.Exec.read(path))
+end
+
+local function writeJson(path, v)
+	local s = encode(v)
+	if s then
+		Core.Exec.write(path, s)
+		return true
+	end
+	return false
+end
+
+local function newId()
+	local ok, g = pcall(function()
+		return HttpService:GenerateGUID(false)
+	end)
+	if ok and type(g) == "string" then
+		return (string.gsub(g, "[^%w]", ""))
+	end
+	return "b" .. tostring(os.time()) .. tostring(math.random(100000, 999999))
+end
+
+-- Place name is fetched once, during init (yielding is only safe there).
+local placeNameCache = nil
+function Brain.placeName()
+	if placeNameCache then
+		return placeNameCache
+	end
 	local ok, info = pcall(function()
-		return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+		return MarketplaceService:GetProductInfo(game.PlaceId)
 	end)
 	if ok and info and info.Name then
-		return info.Name
+		placeNameCache = info.Name
+		return placeNameCache
 	end
-	return "Unknown"
+	return "Place " .. PID
 end
 
--- Fill any missing field so older saves keep working after upgrades.
-local function normalizePlace(pl)
-	pl.name = pl.name or placeName()
-	pl.sess = pl.sess or {}
-	pl.mental = pl.mental or {}
-	pl.macros = pl.macros or {}
-	pl.known = pl.known or {}
-	pl.conf = pl.conf or { move = 0, ui = 0, seq = 0 }
-	pl.totalActions = pl.totalActions or 0
-	pl.updated = pl.updated or os.time()
-	return pl
+local function newData()
+	return {
+		sess = {},
+		mental = {},
+		macros = {},
+		known = {},
+		conf = { move = 0, ui = 0, seq = 0 },
+		totalActions = 0,
+		updated = os.time(),
+	}
 end
 
+-- Fill any missing field so older saves keep working.
+local function normalize(d)
+	d = d or {}
+	d.sess = d.sess or {}
+	d.mental = d.mental or {}
+	d.macros = d.macros or {}
+	d.known = d.known or {}
+	d.conf = d.conf or {}
+	d.conf.move = d.conf.move or 0
+	d.conf.ui = d.conf.ui or 0
+	d.conf.seq = d.conf.seq or 0
+	d.totalActions = d.totalActions or 0
+	d.updated = d.updated or os.time()
+	return d
+end
+
+-- Normalize, then derive totals from the sessions. Returns the same table.
+local function derived(d)
+	d = normalize(d)
+	Brain.recalc(d)
+	return d
+end
+
+local function blankActive()
+	return {
+		active = false,
+		id = nil,
+		name = "",
+		placeId = PID,
+		placeName = placeNameCache or ("Place " .. PID),
+		created = 0,
+		updated = 0,
+		data = newData(),
+	}
+end
+
+Core.Brain = blankActive()
+
+-- ============================================================
+-- Index (list of brains) and files
+-- ============================================================
+
+Brain.index = { migrated = false, brains = {} }
+
+local function saveIndex()
+	writeJson(INDEX, Brain.index)
+end
+
+local function findMeta(id)
+	for i, m in ipairs(Brain.index.brains) do
+		if m.id == id then
+			return m, i
+		end
+	end
+	return nil, nil
+end
+
+local function metaOf(b)
+	local d = b.data
+	return {
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		sessions = #d.sess,
+		actions = d.totalActions or 0,
+		conf = math.floor(d.conf.seq or 0),
+	}
+end
+
+local function upsertMeta(b)
+	local _, i = findMeta(b.id)
+	local meta = metaOf(b)
+	if i then
+		Brain.index.brains[i] = meta
+	else
+		table.insert(Brain.index.brains, meta)
+	end
+end
+
+local function brainPath(id)
+	return DIR .. "/" .. id .. ".json"
+end
+
+local function writeBrain(b)
+	return writeJson(brainPath(b.id), {
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		data = b.data,
+	})
+end
+
+-- ============================================================
+-- Settings
+-- ============================================================
+
+function Brain.loadSettings()
+	local s = readJson(SETTINGS)
+	if not s then
+		return
+	end
+	if type(s.theme) == "string" then
+		Core.Settings.theme = s.theme
+	end
+	if type(s.tokens) == "number" then
+		Core.Settings.tokens = math.clamp(s.tokens, 100, 2000)
+	end
+	if type(s.keys) == "table" then
+		for k in pairs(Core.Settings.keys) do
+			if type(s.keys[k]) == "string" then
+				Core.Settings.keys[k] = s.keys[k]
+			end
+		end
+	end
+end
+
+function Brain.saveSettings()
+	writeJson(SETTINGS, Core.Settings)
+end
+
+-- ============================================================
+-- Migration: older single-file brains (brain_<placeId>.json)
+-- Imported once as separate brains. Old files are left on disk untouched.
+-- ============================================================
+
+local function importLegacy()
+	if Brain.index.migrated then
+		return 0
+	end
+	local files = {}
+	if listfiles then
+		local ok, list = pcall(listfiles, ROOT)
+		if ok and type(list) == "table" then
+			for _, p in ipairs(list) do
+				if type(p) == "string" and string.match(p, "brain_%d+%.json$") then
+					table.insert(files, p)
+				end
+			end
+		end
+	end
+	local single = ROOT .. "/brain_" .. PID .. ".json"
+	if #files == 0 and Core.Exec.isFile(single) then
+		table.insert(files, single)
+	end
+
+	local count = 0
+	for _, path in ipairs(files) do
+		local raw = readJson(path)
+		if raw then
+			if type(raw.cfg) == "table" then
+				if type(raw.cfg.theme) == "string" then
+					Core.Settings.theme = raw.cfg.theme
+				end
+				if type(raw.cfg.tokens) == "number" then
+					Core.Settings.tokens = math.clamp(raw.cfg.tokens, 100, 2000)
+				end
+			end
+			if type(raw.places) == "table" then
+				for pid, pl in pairs(raw.places) do
+					if type(pl) == "table" then
+						local name = pl.name or ("Place " .. tostring(pid))
+						local now = os.time()
+						local b = {
+							id = newId(),
+							name = name .. " (imported)",
+							placeId = tostring(pid),
+							placeName = name,
+							created = now,
+							updated = pl.updated or now,
+							data = derived(pl),
+						}
+						writeBrain(b)
+						upsertMeta(b)
+						count += 1
+					end
+				end
+			end
+		end
+	end
+	Brain.index.migrated = true
+	saveIndex()
+	return count
+end
+
+-- ============================================================
+-- Public API
+-- ============================================================
+
+-- Call once at startup. Loads settings and the index. Loads NO brain.
+function Brain.init()
+	Core.Exec.makeDir(ROOT)
+	Core.Exec.makeDir(DIR)
+	Brain.placeName() -- resolve the game name while yielding is allowed
+	Core.Brain = blankActive()
+
+	Brain.loadSettings()
+	local idx = readJson(INDEX)
+	if idx and type(idx.brains) == "table" then
+		idx.migrated = idx.migrated and true or false
+		Brain.index = idx
+	end
+	local imported = importLegacy()
+	Brain.saveSettings()
+	return imported
+end
+
+function Brain.isActive()
+	return Core.Brain.active == true
+end
+
+-- Brains for the list. This game first, then most recently used.
+function Brain.list()
+	local out = {}
+	for _, m in ipairs(Brain.index.brains) do
+		table.insert(out, m)
+	end
+	table.sort(out, function(a, b)
+		local ah, bh = a.placeId == PID, b.placeId == PID
+		if ah ~= bh then
+			return ah
+		end
+		return (a.updated or 0) > (b.updated or 0)
+	end)
+	return out
+end
+
+-- Create a new brain for the current game and make it active.
+-- Existing brains are kept. The current brain is saved first.
+function Brain.create(name)
+	if Brain.isActive() then
+		Brain.save()
+	end
+	local now = os.time()
+	local count = 0
+	for _, m in ipairs(Brain.index.brains) do
+		if m.placeId == PID then
+			count += 1
+		end
+	end
+	local b = {
+		id = newId(),
+		name = (name and name ~= "") and name or ("Brain #" .. (count + 1)),
+		placeId = PID,
+		placeName = Brain.placeName(),
+		created = now,
+		updated = now,
+		data = newData(),
+	}
+	writeBrain(b)
+	upsertMeta(b)
+	saveIndex()
+	Core.Brain = {
+		active = true,
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		data = b.data,
+	}
+	return b.id
+end
+
+-- Load a saved brain by id. Saves the current brain first.
+function Brain.activate(id)
+	local meta = findMeta(id)
+	if not meta then
+		return false, "that brain no longer exists"
+	end
+	local raw = readJson(brainPath(id))
+	if not raw or type(raw.data) ~= "table" then
+		return false, "brain file is missing or damaged"
+	end
+	if Brain.isActive() then
+		Brain.save()
+	end
+	Core.Brain = {
+		active = true,
+		id = id,
+		name = raw.name or meta.name,
+		placeId = raw.placeId or meta.placeId,
+		placeName = raw.placeName or meta.placeName,
+		created = raw.created or meta.created,
+		updated = raw.updated or meta.updated,
+		-- Totals are derived from the sessions, so never trust stored counters.
+		data = derived(raw.data),
+	}
+	return true
+end
+
+-- Save and deactivate. Nothing is learned until another brain is loaded.
+function Brain.unload()
+	if Brain.isActive() then
+		Brain.save()
+	end
+	Core.Brain = blankActive()
+end
+
+-- Delete a brain file and its index entry (unloads it first if active).
+function Brain.delete(id)
+	if Brain.isActive() and Core.Brain.id == id then
+		Brain.unload()
+	end
+	local _, i = findMeta(id)
+	if i then
+		table.remove(Brain.index.brains, i)
+	end
+	Core.Exec.delete(brainPath(id))
+	saveIndex()
+end
+
+-- The data table the learning modules write into. Always a table, even when
+-- inactive; the inactive one is never saved and learning is blocked.
 function Brain.ensurePlace()
-	local db = Core.Brain
-	local pl = db.places[pid]
-	if not pl then
-		pl = {}
-		db.places[pid] = pl
-	end
-	return normalizePlace(pl)
+	return Core.Brain.data
 end
 
--- Recompute confidence and the set of known action types from recorded sessions.
--- Confidence gates Clone and Ghost, so it must reflect real data (not stay at 0).
+-- Confidence and known action types, recomputed from recorded sessions.
+-- Confidence gates Clone and Ghost, so it must reflect real data.
 function Brain.recalc(pl)
 	pl = pl or Brain.ensurePlace()
 	local moveN, uiN, totalN = 0, 0, 0
@@ -90,7 +469,7 @@ function Brain.recalc(pl)
 	return pl.conf.seq
 end
 
--- Mental map: remember where the player has been (spatially hashed).
+-- Mental map: where the player has been (spatially hashed).
 function Brain.mark(pos, tag)
 	local pl = Brain.ensurePlace()
 	local k = Perf.spatialHash(pos)
@@ -125,40 +504,16 @@ local function capMental(pl)
 	end
 end
 
-function Brain.load()
-	Core.Exec.makeDir(DIR)
-	local path = DIR .. "/brain_" .. pid .. ".json"
-	local raw = Core.Exec.isFile(path) and Core.Exec.read(path)
-	if not raw then
-		return false
-	end
-	local ok, data = pcall(Core.HttpService.JSONDecode, Core.HttpService, raw)
-	if not ok or type(data) ~= "table" then
-		return false
-	end
-	data.places = data.places or {}
-	data.cfg = data.cfg or {}
-	-- Merge defaults so newly added settings exist in old saves.
-	local defaults = Core.Brain.cfg
-	for k, v in pairs(defaults) do
-		if data.cfg[k] == nil then
-			data.cfg[k] = v
-		end
-	end
-	data.cfg.keys = data.cfg.keys or {}
-	for k, v in pairs(defaults.keys) do
-		if data.cfg.keys[k] == nil then
-			data.cfg.keys[k] = v
-		end
-	end
-	Core.Brain = data
-	return true
-end
-
+-- Save the active brain. Does nothing when no brain is loaded.
 function Brain.save()
+	local B = Core.Brain
+	if not B.active then
+		return false
+	end
 	local T = Core.Tokens
-	local pl = Brain.ensurePlace()
+	local pl = B.data
 	pl.updated = os.time()
+	B.updated = pl.updated
 	Brain.recalc(pl)
 	-- Low tokens: compact memory, keeping the richest sessions.
 	if T.cur < T.max * 0.2 then
@@ -173,10 +528,10 @@ function Brain.save()
 	end
 	capMental(pl)
 	Core.tokensSpend(T.cost.save)
-	local ok, encoded = pcall(Core.HttpService.JSONEncode, Core.HttpService, Core.Brain)
-	if ok then
-		Core.Exec.write(DIR .. "/brain_" .. pid .. ".json", encoded)
-	end
+	writeBrain(B)
+	upsertMeta(B)
+	saveIndex()
+	return true
 end
 
 return Brain
@@ -361,6 +716,10 @@ function C.tick(dt)
 end
 
 function C.start()
+	if not Brain.isActive() then
+		Core.toast("🧠 Load or create a brain first (Brains tab)")
+		return false
+	end
 	local pl = Brain.ensurePlace()
 	if #pl.sess == 0 then
 		Core.toast("⚠️ Observe first!")
@@ -436,7 +795,8 @@ local UI = __require("modules/ui")
 local Commands = {}
 local AI = Core.AI
 
-local function reclaimAll()
+local function stopLearning()
+	Observer.stop()
 	Clone.stop()
 	Ghost.stop()
 end
@@ -466,13 +826,28 @@ local function handle(text)
 	elseif cmd == "lend" then
 		Ghost.toggle("lend")
 	elseif cmd == "reclaim" then
-		reclaimAll()
+		stopLearning()
 	elseif cmd == "pause" then
 		AI.paused = not AI.paused
 		Core.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
 	elseif cmd == "save" then
-		Brain.save()
-		Core.toast("💾 Saved")
+		if Brain.save() then
+			Core.toast("💾 Saved " .. Core.Brain.name)
+		else
+			Core.toast("⚠️ Load a brain first (Brains tab)")
+		end
+	elseif cmd == "brain" then
+		if Brain.isActive() then
+			Core.toast("🧠 " .. Core.Brain.name .. " (" .. Core.Brain.placeName .. ")")
+		else
+			Core.toast("No brain loaded. Open the 🧠 Brains tab.")
+		end
+	elseif cmd == "brains" then
+		Core.toast(#Brain.list() .. " brain(s) saved · open the 🧠 Brains tab")
+	elseif cmd == "unload" then
+		stopLearning()
+		Brain.unload()
+		Core.toast("⏏ Unloaded (saved)")
 	elseif cmd == "tokens" then
 		Core.toast(string.format("🪙 %d / %d", math.floor(Core.Tokens.cur), Core.Tokens.max))
 	elseif cmd == "scan" then
@@ -493,14 +868,14 @@ local function handle(text)
 		local pl = Brain.ensurePlace()
 		Core.toast(string.format("📊 %s · sess %d · conf %d%%", AI.mode, #pl.sess, math.floor(pl.conf.seq)))
 	else
-		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|tokens|scan|triggers|status")
+		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status")
 	end
 end
 
 function Commands.bind()
-	local keys = Core.Brain.cfg.keys
+	local keys = Core.Settings.keys
 
-	-- Chat commands (legacy chat). Pcall: the event may not exist on every game.
+	-- Chat commands. pcall: the event may not exist in every experience.
 	pcall(function()
 		Core.LocalPlayer.Chatted:Connect(handle)
 	end)
@@ -519,7 +894,7 @@ function Commands.bind()
 			elseif k == keys.clone then
 				Clone.toggle()
 			elseif k == keys.reclaim then
-				reclaimAll()
+				stopLearning()
 			elseif k == keys.gui then
 				UI.toggle()
 			end
@@ -528,7 +903,7 @@ function Commands.bind()
 
 	-- UI clicks while observing feed the ui_click learner.
 	Core.UserInput.InputBegan:Connect(function(i, gp)
-		if not gp or not Observer.active then
+		if gp or not Observer.active then
 			return
 		end
 		if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then
@@ -580,15 +955,24 @@ Core.AI = { mode = "idle", learning = false, paused = false, persona = "Mirror" 
 -- Recent action window (short-term memory used by goal inference).
 Core.WM = {}
 
--- Persistent brain. Replaced wholesale by Brain.load() when a save exists.
+-- Global settings (survive every brain). Saved to AdaptivityAI/settings.json.
+Core.Settings = {
+	theme = "light",
+	tokens = 500,
+	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
+}
+
+-- The active brain. Brain.lua owns this table; it is inactive until the user
+-- loads or creates one. Nothing is learned or saved while inactive.
 Core.Brain = {
-	v = "1.0",
-	places = {},
-	cfg = {
-		theme = "light",
-		tokens = 500,
-		keys = { reclaim = "F", observe = "G", ghost = "H", clone = "K", gui = "J" },
-	},
+	active = false,
+	id = nil,
+	name = "",
+	placeId = tostring(game.PlaceId),
+	placeName = "",
+	created = 0,
+	updated = 0,
+	data = {},
 }
 
 -- Replaced by the UI module once the GUI exists. Until then, print.
@@ -733,6 +1117,14 @@ function Core.Exec.makeDir(path)
 	end
 end
 
+function Core.Exec.delete(path)
+	if delfile then
+		if Core.Exec.isFile(path) then pcall(delfile, path) end
+	elseif writefile then
+		pcall(writefile, path, "")
+	end
+end
+
 return Core
 end
 
@@ -790,6 +1182,10 @@ local function apply(a)
 end
 
 function G.start(mode)
+	if not Brain.isActive() then
+		Core.toast("🧠 Load or create a brain first (Brains tab)")
+		return false
+	end
 	local pl = Brain.ensurePlace()
 	local sess = bestSession(pl)
 	if not sess or #sess.actions == 0 then
@@ -1013,6 +1409,10 @@ local SPRINT_SPEED = 20 -- studs per second that count as a sprint
 function Observer.start()
 	if Observer.active then
 		return
+	end
+	if not Brain.isActive() then
+		Core.toast("🧠 Load or create a brain first (Brains tab)")
+		return false
 	end
 	Observer.active = true
 	AI.learning = true
@@ -1377,9 +1777,11 @@ end
 
 __factories["modules/ui"] = function()
 -- ui.lua
--- Draggable, resizable panel with live stats and controls. Light/dark themes.
--- The panel is rebuilt on theme change; all input connections are tracked
--- and disconnected on rebuild so nothing leaks.
+-- Panel with three tabs:
+--   Home      live status, bars, and the main controls
+--   Brains    every saved brain, with the game it belongs to; load / new / delete
+--   Settings  theme, token cap, keybinds, unload
+-- Draggable, resizable, light and dark. Rebuilt on theme change.
 
 local Core = __require("modules/core")
 local Theme = __require("modules/theme")
@@ -1390,9 +1792,36 @@ local Clone = __require("modules/clone")
 local Ghost = __require("modules/ghost")
 local Perf = __require("modules/perf")
 
-local UI = { visible = true, screen = nil, frame = nil, mini = nil, labels = {}, buttons = {}, conns = {} }
+local UI = {
+	visible = true,
+	page = "home",
+	screen = nil,
+	frame = nil,
+	mini = nil,
+	subtitle = nil,
+	tabs = {},
+	pages = {},
+	L = {},
+	B = {},
+	bars = {},
+	conns = {},
+	toasts = {},
+	holder = nil,
+	pending = nil,
+}
+
 local T = Core.Tokens
 local AI = Core.AI
+local order = 0
+
+local function nextOrder()
+	order += 1
+	return order
+end
+
+-- ============================================================
+-- Small helpers
+-- ============================================================
 
 local function new(class, props, parent)
 	local o = Instance.new(class)
@@ -1405,8 +1834,8 @@ local function new(class, props, parent)
 	return o
 end
 
-local function corner(parent)
-	return new("UICorner", {}, parent)
+local function corner(parent, r)
+	return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, parent)
 end
 
 local function track(conn)
@@ -1414,32 +1843,54 @@ local function track(conn)
 	return conn
 end
 
-local function button(parent, text, pos, size, color)
+local function button(parent, text, size, color)
 	local b = new("TextButton", {
 		Text = text,
-		Position = pos,
-		Size = size,
+		Size = size or UDim2.new(1, 0, 0, 28),
 		BackgroundColor3 = color or Theme.c.acc,
 		TextColor3 = Theme.c.txt,
 		Font = Enum.Font.GothamBold,
-		TextSize = 12,
+		TextSize = 11,
 		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
 	}, parent)
-	corner(b)
+	corner(b, 6)
 	return b
 end
 
-local function label(parent, text, pos, size, color, textSize, font)
+local function label(parent, text, h, color, size, bold)
 	return new("TextLabel", {
 		Text = text,
-		Position = pos,
-		Size = size,
+		Size = UDim2.new(1, 0, 0, h),
 		BackgroundTransparency = 1,
 		TextColor3 = color or Theme.c.txt,
-		TextSize = textSize or 11,
-		Font = font or Enum.Font.Gotham,
+		TextSize = size or 11,
+		Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham,
 		TextXAlignment = Enum.TextXAlignment.Left,
+		TextWrapped = true,
+		LayoutOrder = nextOrder(),
 	}, parent)
+end
+
+local function pageFrame(parent, name)
+	local sf = new("ScrollingFrame", {
+		Name = name,
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 4,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		Visible = false,
+	}, parent)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+	new("UIPadding", {
+		PaddingLeft = UDim.new(0, 8),
+		PaddingRight = UDim.new(0, 8),
+		PaddingTop = UDim.new(0, 6),
+		PaddingBottom = UDim.new(0, 8),
+	}, sf)
+	return sf
 end
 
 local function isPress(i)
@@ -1492,11 +1943,83 @@ local function resizable(handle, target)
 			return
 		end
 		local d = i.Position - startInput
-		local w = math.clamp(startSize.X + d.X, 300, 650)
-		local h = math.clamp(startSize.Y + d.Y, 200, 520)
+		local w = math.clamp(startSize.X + d.X, 380, 640)
+		local h = math.clamp(startSize.Y + d.Y, 300, 560)
 		target.Size = UDim2.new(0, w, 0, h)
 	end))
 end
+
+-- A labelled horizontal bar that fills from 0 to 100.
+local function barRow(page, key, title, color)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("TextLabel", {
+		Text = title,
+		Size = UDim2.new(0.24, 0, 1, 0),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.dim,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+	local bg = new("Frame", {
+		Position = UDim2.new(0.26, 0, 0.2, 0),
+		Size = UDim2.new(0.48, 0, 0.6, 0),
+		BackgroundColor3 = Theme.c.brd,
+		BorderSizePixel = 0,
+	}, row)
+	corner(bg, 4)
+	local fill = new("Frame", {
+		Size = UDim2.new(0, 0, 1, 0),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+	}, bg)
+	corner(fill, 4)
+	local txt = new("TextLabel", {
+		Position = UDim2.new(0.76, 0, 0, 0),
+		Size = UDim2.new(0.24, 0, 1, 0),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.txt,
+		TextSize = 10,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Text = "0%",
+	}, row)
+	UI.bars[key] = { fill = fill, txt = txt }
+end
+
+local function setBar(key, pct, text)
+	local b = UI.bars[key]
+	if not b then
+		return
+	end
+	local p = math.clamp(pct, 0, 100)
+	b.fill.Size = UDim2.new(p / 100, 0, 1, 0)
+	b.txt.Text = text or (math.floor(p) .. "%")
+end
+
+local function modeColor(mode, active)
+	if not active then
+		return Theme.c.dim
+	end
+	if mode == "observing" then
+		return Theme.c.ok
+	end
+	if mode == "ghost" or mode == "lend" then
+		return Theme.c.acc
+	end
+	if mode == "clone" or mode == "curious_clone" then
+		return Theme.c.warn
+	end
+	return Theme.c.txt
+end
+
+-- ============================================================
+-- Toasts (stacked, never overlapping)
+-- ============================================================
 
 function UI.toast(msg)
 	if not UI.screen then
@@ -1505,18 +2028,27 @@ function UI.toast(msg)
 	end
 	local t = new("TextLabel", {
 		Text = tostring(msg),
-		Size = UDim2.new(0, 260, 0, 26),
-		Position = UDim2.new(0.5, -130, 0, 52),
+		Size = UDim2.new(0, 330, 0, 26),
+		Position = UDim2.new(0.5, -165, 0, 52 + #UI.toasts * 30),
 		BackgroundColor3 = Theme.c.panel,
 		TextColor3 = Theme.c.txt,
 		Font = Enum.Font.Gotham,
 		TextSize = 11,
 		ZIndex = 90,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, UI.screen)
-	corner(t)
-	task.delay(2.2, function()
-		if t.Parent then
-			t:Destroy()
+	corner(t, 6)
+	table.insert(UI.toasts, t)
+	task.delay(2.4, function()
+		for i, v in ipairs(UI.toasts) do
+			if v == t then
+				table.remove(UI.toasts, i)
+				break
+			end
+		end
+		Core.destroy(t)
+		for i, v in ipairs(UI.toasts) do
+			v.Position = UDim2.new(0.5, -165, 0, 52 + (i - 1) * 30)
 		end
 	end)
 end
@@ -1531,139 +2063,516 @@ function UI.toggle()
 	end
 end
 
+function UI.showPage(name)
+	UI.page = name
+	for k, p in pairs(UI.pages) do
+		p.Visible = (k == name)
+	end
+	for k, t in pairs(UI.tabs) do
+		t.BackgroundColor3 = (k == name) and Theme.c.acc or Theme.c.panel
+		t.TextColor3 = (k == name) and Color3.new(1, 1, 1) or Theme.c.txt
+	end
+	if name == "brains" then
+		UI.renderBrains()
+	elseif name == "settings" then
+		UI.renderSettings()
+	end
+end
+
+-- ============================================================
+-- Learning control (shared by every brain action)
+-- ============================================================
+
+function UI.stopLearning()
+	Observer.stop()
+	Clone.stop()
+	Ghost.stop()
+end
+
+function UI.load(id)
+	UI.stopLearning()
+	local ok, err = Brain.activate(id)
+	if ok then
+		UI.toast("🧠 Loaded: " .. Core.Brain.name)
+	else
+		UI.toast("⚠️ " .. tostring(err))
+	end
+	UI.refresh()
+	UI.renderBrains()
+end
+
+function UI.create()
+	UI.stopLearning()
+	Brain.create(nil)
+	UI.toast("🧠 New brain for " .. Core.Brain.placeName)
+	UI.refresh()
+	UI.renderBrains()
+end
+
+function UI.delete(id)
+	if Core.Brain.id == id then
+		UI.stopLearning()
+	end
+	Brain.delete(id)
+	UI.toast("🗑 Brain deleted")
+	UI.refresh()
+	UI.renderBrains()
+end
+
+-- Two taps to delete, so a stray tap cannot wipe a brain.
+function UI.askDelete(id, btn)
+	if UI.pending and UI.pending.id == id and os.clock() - UI.pending.t < 3 then
+		UI.pending = nil
+		UI.delete(id)
+		return
+	end
+	UI.pending = { id = id, t = os.clock() }
+	btn.Text = "Sure? Tap again"
+	task.delay(3.1, function()
+		if UI.pending and UI.pending.id == id then
+			UI.pending = nil
+		end
+		if btn.Parent then
+			btn.Text = "🗑 Delete"
+		end
+	end)
+end
+
+function UI.setCap(n)
+	Core.Settings.tokens = math.clamp(n, 100, 2000)
+	Core.Tokens.max = Core.Settings.tokens
+	Core.Tokens.cur = math.min(Core.Tokens.cur, Core.Tokens.max)
+	Brain.saveSettings()
+	UI.renderSettings()
+	UI.refresh()
+end
+
+function UI.toggleTheme()
+	Core.Settings.theme = Theme.isDark and "light" or "dark"
+	Brain.saveSettings()
+	UI.build()
+end
+
+-- ============================================================
+-- Pages
+-- ============================================================
+
+local function buildHome(page)
+	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
+	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
+	UI.L.stats = label(page, "", 14, Theme.c.txt, 11)
+	UI.L.perf = label(page, "", 14, Theme.c.dim, 10)
+
+	barRow(page, "tok", "🪙 Tokens", Theme.c.warn)
+	barRow(page, "move", "🏃 Movement", Theme.c.ok)
+	barRow(page, "ui", "🖱 UI clicks", Theme.c.acc)
+	barRow(page, "seq", "🧩 Overall", Color3.fromRGB(160, 110, 255))
+
+	local grid = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 110),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("UIGridLayout", {
+		CellSize = UDim2.new(0.5, -4, 0, 30),
+		CellPadding = UDim2.new(0, 8, 0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, grid)
+
+	UI.B.observer = button(grid, "👁 Observe", nil, Theme.c.ok)
+	UI.B.ghost = button(grid, "👻 Ghost replay", nil, Theme.c.acc)
+	UI.B.clone = button(grid, "🫥 Clone (curious)", nil, Theme.c.acc)
+	UI.B.lend = button(grid, "🤖 Lend", nil, Theme.c.warn)
+	UI.B.save = button(grid, "💾 Save now", nil, Theme.c.brd)
+	UI.B.pause = button(grid, "⏸ Pause", nil, Theme.c.brd)
+
+	track(UI.B.observer.MouseButton1Click:Connect(function()
+		Observer.toggle()
+		UI.refresh()
+	end))
+	track(UI.B.ghost.MouseButton1Click:Connect(function()
+		Ghost.toggle("ghost")
+		UI.refresh()
+	end))
+	track(UI.B.clone.MouseButton1Click:Connect(function()
+		Clone.toggle()
+		UI.refresh()
+	end))
+	track(UI.B.lend.MouseButton1Click:Connect(function()
+		Ghost.toggle("lend")
+		UI.refresh()
+	end))
+	track(UI.B.save.MouseButton1Click:Connect(function()
+		if Brain.save() then
+			UI.toast("💾 Saved " .. Core.Brain.name)
+		else
+			UI.toast("⚠️ Load a brain first (Brains tab)")
+		end
+	end))
+	track(UI.B.pause.MouseButton1Click:Connect(function()
+		AI.paused = not AI.paused
+		UI.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
+		UI.refresh()
+	end))
+
+	label(page, "Keys: G observe · H ghost · K clone · F reclaim · J panel", 16, Theme.c.dim, 10)
+end
+
+local function buildBrains(page)
+	local newBtn = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	newBtn.Text = "＋ New brain for " .. Brain.placeName()
+	track(newBtn.MouseButton1Click:Connect(UI.create))
+
+	label(
+		page,
+		"Every brain is kept. Nothing loads by itself: tap Load on the one you want. A game can have many brains.",
+		30,
+		Theme.c.dim,
+		10
+	)
+
+	local holder = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
+	UI.holder = holder
+end
+
+local function buildSettings(page)
+	UI.B.theme = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.theme.MouseButton1Click:Connect(UI.toggleTheme))
+
+	UI.L.cap = label(page, "", 16, Theme.c.txt, 12, true)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local minus = button(row, "−100", UDim2.new(0.5, -4, 1, 0), Theme.c.brd)
+	minus.Position = UDim2.new(0, 0, 0, 0)
+	local plus = button(row, "+100", UDim2.new(0.5, -4, 1, 0), Theme.c.brd)
+	plus.Position = UDim2.new(0.5, 4, 0, 0)
+	track(minus.MouseButton1Click:Connect(function()
+		UI.setCap(Core.Settings.tokens - 100)
+	end))
+	track(plus.MouseButton1Click:Connect(function()
+		UI.setCap(Core.Settings.tokens + 100)
+	end))
+
+	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
+
+	UI.B.unload = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.err)
+	track(UI.B.unload.MouseButton1Click:Connect(function()
+		if not Brain.isActive() then
+			UI.toast("Nothing is loaded")
+			return
+		end
+		local name = Core.Brain.name
+		UI.stopLearning()
+		Brain.unload()
+		UI.toast("⏏ Unloaded " .. name .. " (saved)")
+		UI.refresh()
+		UI.renderSettings()
+	end))
+
+	label(page, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
+end
+
+function UI.renderSettings()
+	if not UI.B.theme then
+		return
+	end
+	UI.B.theme.Text = Theme.isDark and "☀️ Switch to light theme" or "🌙 Switch to dark theme"
+	UI.L.cap.Text = "🪙 Token cap: " .. Core.Settings.tokens
+	local k = Core.Settings.keys
+	UI.L.keys.Text = string.format(
+		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
+		k.observe,
+		k.ghost,
+		k.clone,
+		k.reclaim,
+		k.gui
+	)
+	UI.B.unload.Text = Brain.isActive() and ("⏏ Unload \"" .. Core.Brain.name .. "\"") or "⏏ Nothing loaded"
+end
+
+local function brainCard(parent, m, isActive)
+	local here = m.placeId == tostring(game.PlaceId)
+	local card = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 64),
+		BackgroundColor3 = isActive and Theme.c.acc or Theme.c.panel,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+	}, parent)
+	corner(card, 8)
+
+	local fg = isActive and Color3.new(1, 1, 1) or Theme.c.txt
+	local sub = isActive and Color3.new(1, 1, 1) or Theme.c.dim
+
+	new("TextLabel", {
+		Text = "🎮 " .. tostring(m.placeName) .. (here and "  · this game" or ""),
+		Position = UDim2.new(0, 10, 0, 6),
+		Size = UDim2.new(1, -118, 0, 14),
+		BackgroundTransparency = 1,
+		TextColor3 = sub,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card)
+	new("TextLabel", {
+		Text = "🧠 " .. tostring(m.name),
+		Position = UDim2.new(0, 10, 0, 21),
+		Size = UDim2.new(1, -118, 0, 16),
+		BackgroundTransparency = 1,
+		TextColor3 = fg,
+		TextSize = 13,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card)
+	new("TextLabel", {
+		Text = string.format(
+			"Sessions %d · Actions %d · Conf %d%% · %s",
+			m.sessions or 0,
+			m.actions or 0,
+			m.conf or 0,
+			os.date("%d %b %Y", m.updated or 0)
+		),
+		Position = UDim2.new(0, 10, 0, 42),
+		Size = UDim2.new(1, -118, 0, 14),
+		BackgroundTransparency = 1,
+		TextColor3 = sub,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card)
+
+	local load = button(card, isActive and "✓ Active" or "Load", UDim2.new(0, 98, 0, 24), isActive and Theme.c.ok or Theme.c.acc)
+	load.Position = UDim2.new(1, -106, 0, 6)
+	if not isActive then
+		track(load.MouseButton1Click:Connect(function()
+			UI.load(m.id)
+		end))
+	end
+
+	local del = button(card, "🗑 Delete", UDim2.new(0, 98, 0, 22), Theme.c.err)
+	del.Position = UDim2.new(1, -106, 0, 36)
+	del.TextSize = 10
+	track(del.MouseButton1Click:Connect(function()
+		UI.askDelete(m.id, del)
+	end))
+end
+
+function UI.renderBrains()
+	local holder = UI.holder
+	if not holder then
+		return
+	end
+	for _, c in ipairs(holder:GetChildren()) do
+		if c:IsA("GuiObject") then
+			c:Destroy()
+		end
+	end
+	local list = Brain.list()
+	if #list == 0 then
+		label(holder, "No brains yet. Tap “New brain” above to start one for this game.", 30, Theme.c.dim, 10)
+		return
+	end
+	for _, m in ipairs(list) do
+		brainCard(holder, m, Brain.isActive() and Core.Brain.id == m.id)
+	end
+end
+
+-- ============================================================
+-- Frame
+-- ============================================================
+
 function UI.build()
-	-- Apply the saved theme before anything is drawn.
-	Theme.set(Core.Brain.cfg.theme == "dark")
+	Theme.set(Core.Settings.theme == "dark")
 	for _, c in ipairs(UI.conns) do
 		c:Disconnect()
 	end
 	UI.conns = {}
-	if UI.screen then
-		UI.screen:Destroy()
-	end
+	UI.toasts = {}
+	UI.bars = {}
+	UI.L = {}
+	UI.B = {}
+	UI.tabs = {}
+	UI.pages = {}
+	order = 0
+	Core.destroy(UI.screen)
 
-	local sg = new("ScreenGui", { Name = "AdaptivityAIGUI", ResetOnSpawn = false }, Core.PlayerGui)
+	local sg = new("ScreenGui", {
+		Name = "AdaptivityAIGUI",
+		ResetOnSpawn = false,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, Core.PlayerGui)
 	UI.screen = sg
 
-	local mini = button(sg, "🧠", UDim2.new(0, 10, 0.4, 0), UDim2.new(0, 42, 0, 42))
+	local mini = new("TextButton", {
+		Text = "🧠",
+		Size = UDim2.new(0, 42, 0, 42),
+		Position = UDim2.new(0, 10, 0.4, 0),
+		BackgroundColor3 = Theme.c.acc,
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+		BorderSizePixel = 0,
+		Visible = not UI.visible,
+	}, sg)
+	corner(mini, 21)
 	track(mini.MouseButton1Click:Connect(UI.toggle))
-	mini.Visible = not UI.visible
 	UI.mini = mini
 
 	local f = new("Frame", {
-		Size = UDim2.new(0, 460, 0, 330),
+		Size = UDim2.new(0, 480, 0, 400),
 		Position = UDim2.new(0, 10, 0.1, 0),
 		BackgroundColor3 = Theme.c.bg,
+		BorderSizePixel = 0,
 		Visible = UI.visible,
 		ClipsDescendants = true,
 	}, sg)
-	corner(f)
+	corner(f, 10)
 	UI.frame = f
 
-	local bar = new("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Theme.c.panel }, f)
-	label(bar, "🧠 AdaptivityAI V1", UDim2.new(0.7, 0, 1, 0), UDim2.new(0, 8, 0, 0), Theme.c.txt, 12, Enum.Font.GothamBold)
-	local close = button(bar, "✕", UDim2.new(1, -32, 0, 2), UDim2.new(0, 26, 0, 26), Theme.c.err)
+	-- Header: title, active-brain line, close
+	local header = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 44),
+		BackgroundColor3 = Theme.c.panel,
+		BorderSizePixel = 0,
+	}, f)
+	new("TextLabel", {
+		Text = "🧠 AdaptivityAI",
+		Position = UDim2.new(0, 10, 0, 4),
+		Size = UDim2.new(1, -50, 0, 20),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.txt,
+		TextSize = 14,
+		Font = Enum.Font.GothamBold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, header)
+	UI.subtitle = new("TextLabel", {
+		Position = UDim2.new(0, 10, 0, 24),
+		Size = UDim2.new(1, -50, 0, 16),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.c.dim,
+		TextSize = 10,
+		Font = Enum.Font.Gotham,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, header)
+	local close = new("TextButton", {
+		Text = "✕",
+		Position = UDim2.new(1, -34, 0, 9),
+		Size = UDim2.new(0, 26, 0, 26),
+		BackgroundColor3 = Theme.c.err,
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		BorderSizePixel = 0,
+	}, header)
+	corner(close, 6)
 	track(close.MouseButton1Click:Connect(UI.toggle))
-	draggable(bar, f)
+	draggable(header, f)
 
-	local grip = button(f, "", UDim2.new(1, -16, 1, -16), UDim2.new(0, 16, 0, 16))
+	-- Tabs
+	local tabBar = new("Frame", {
+		Position = UDim2.new(0, 0, 0, 46),
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+	}, f)
+	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "settings", "⚙ Settings" } }
+	for i, def in ipairs(defs) do
+		local key = def[1]
+		local b = new("TextButton", {
+			Text = def[2],
+			Position = UDim2.new((i - 1) / 3, 4, 0, 0),
+			Size = UDim2.new(1 / 3, -8, 1, 0),
+			BackgroundColor3 = Theme.c.panel,
+			TextColor3 = Theme.c.txt,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			BorderSizePixel = 0,
+		}, tabBar)
+		corner(b, 6)
+		UI.tabs[key] = b
+		track(b.MouseButton1Click:Connect(function()
+			UI.showPage(key)
+		end))
+	end
+
+	-- Pages
+	local container = new("Frame", {
+		Position = UDim2.new(0, 0, 0, 80),
+		Size = UDim2.new(1, 0, 1, -80),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+	}, f)
+	local homePage = pageFrame(container, "home")
+	buildHome(homePage)
+	UI.pages.home = homePage
+	local brainsPage = pageFrame(container, "brains")
+	buildBrains(brainsPage)
+	UI.pages.brains = brainsPage
+	local settingsPage = pageFrame(container, "settings")
+	buildSettings(settingsPage)
+	UI.pages.settings = settingsPage
+
+	-- Resize grip
+	local grip = new("TextButton", {
+		Text = "",
+		Position = UDim2.new(1, -16, 1, -16),
+		Size = UDim2.new(0, 16, 0, 16),
+		BackgroundColor3 = Theme.c.acc,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+	}, f)
+	corner(grip, 4)
 	resizable(grip, f)
 
-	local body = new("ScrollingFrame", {
-		Size = UDim2.new(1, -8, 1, -38),
-		Position = UDim2.new(0, 4, 0, 34),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ScrollBarThickness = 4,
-		CanvasSize = UDim2.new(0, 0, 0, 420),
-	}, f)
-
-	local L = {}
-	local y = 0
-	local function row(key, text, color, h, size)
-		L[key] = label(body, text, UDim2.new(0, 4, 0, y), UDim2.new(1, -8, 0, h or 16), color, size)
-		y += (h or 16) + 2
-	end
-	row("mode", "🧠 IDLE", Theme.c.acc, 20, 14)
-	row("game", "Game: ...", Theme.c.dim, 14, 10)
-	row("stats", "Sessions 0 · Actions 0", Theme.c.txt)
-	row("tok", "🪙 0/0", Theme.c.warn)
-	row("conf", "Move 0% · UI 0% · Seq 0%", Theme.c.ok)
-	row("goal", "Goal: explore · Urgency 0%", Theme.c.dim)
-	row("perf", "Perf tier · FPS", Theme.c.dim)
-	y += 6
-
-	local bObs = button(body, "👁 Observer", UDim2.new(0, 4, 0, y), UDim2.new(0.5, -6, 0, 26), Theme.c.ok)
-	local bGhost = button(body, "👻 Ghost", UDim2.new(0.5, 2, 0, y), UDim2.new(0.5, -6, 0, 26))
-	y += 30
-	local bClone = button(body, "🫥 Clone (curious)", UDim2.new(0, 4, 0, y), UDim2.new(0.5, -6, 0, 26))
-	local bLend = button(body, "🤖 Lend", UDim2.new(0.5, 2, 0, y), UDim2.new(0.5, -6, 0, 26), Theme.c.warn)
-	y += 30
-	local bSave = button(body, "💾 Save", UDim2.new(0, 4, 0, y), UDim2.new(0.5, -6, 0, 26), Theme.c.brd)
-	local bTheme = button(body, "🌙 Theme", UDim2.new(0.5, 2, 0, y), UDim2.new(0.5, -6, 0, 26), Theme.c.brd)
-	y += 30
-	body.CanvasSize = UDim2.new(0, 0, 0, y + 10)
-
-	UI.labels = L
-	UI.buttons = { observer = bObs, ghost = bGhost, clone = bClone, lend = bLend }
-
-	track(bObs.MouseButton1Click:Connect(function()
-		Observer.toggle()
-		UI.refresh()
-	end))
-	track(bGhost.MouseButton1Click:Connect(function()
-		Ghost.toggle("ghost")
-		UI.refresh()
-	end))
-	track(bClone.MouseButton1Click:Connect(function()
-		Clone.toggle()
-		UI.refresh()
-	end))
-	track(bLend.MouseButton1Click:Connect(function()
-		Ghost.toggle("lend")
-		UI.refresh()
-	end))
-	track(bSave.MouseButton1Click:Connect(function()
-		Brain.save()
-		UI.toast("💾 Saved")
-	end))
-	track(bTheme.MouseButton1Click:Connect(function()
-		local dark = not Theme.isDark
-		Theme.set(dark)
-		Core.Brain.cfg.theme = dark and "dark" or "light"
-		UI.build()
-		UI.refresh()
-	end))
-
+	UI.showPage(UI.page)
 	UI.refresh()
 end
 
+-- Live numbers. Called about once a second by the main loop.
 function UI.refresh()
-	if not UI.screen or not UI.labels.mode then
+	if not UI.screen or not UI.L.mode then
 		return
 	end
-	local L, B = UI.labels, UI.buttons
+	local L, B = UI.L, UI.B
 	local pl = Brain.ensurePlace()
-	local mode = AI.mode
-	if Clone.active then
-		mode = "clone"
+	local active = Brain.isActive()
+
+	if UI.subtitle then
+		UI.subtitle.Text = active and ("🧠 " .. Core.Brain.name .. "  ·  🎮 " .. Core.Brain.placeName)
+			or "No brain loaded: open the 🧠 Brains tab"
 	end
-	L.mode.Text = string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or "")
-	L.game.Text = "Game: " .. tostring(pl.name)
-	L.stats.Text = string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0)
-	L.tok.Text = string.format("🪙 %d/%d", math.floor(T.cur), T.max)
-	L.conf.Text = string.format(
-		"Move %d%% · UI %d%% · Seq %d%%",
-		math.floor(pl.conf.move),
-		math.floor(pl.conf.ui),
-		math.floor(pl.conf.seq)
-	)
+
+	local mode = Clone.active and "clone" or AI.mode
+	L.mode.Text = (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or "")
+	L.mode.TextColor3 = modeColor(mode, active)
 	L.goal.Text = string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
-	L.perf.Text = string.format("Perf tier %d · FPS %d · Mem %.0fMB", Perf.tier, math.floor(Perf.fps), Core.memMB())
-	B.observer.Text = Observer.active and "⏹ Stop Observer" or "👁 Observer"
-	B.ghost.Text = AI.mode == "ghost" and "⏹ Stop Ghost" or "👻 Ghost"
-	B.clone.Text = Clone.active and "⏹ Stop Clone" or "🫥 Clone (curious)"
+	L.stats.Text = string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0)
+	L.perf.Text = string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB())
+
+	setBar("tok", T.cur / T.max * 100, string.format("%d/%d", math.floor(T.cur), T.max))
+	setBar("move", pl.conf.move)
+	setBar("ui", pl.conf.ui)
+	setBar("seq", pl.conf.seq)
+
+	B.observer.Text = Observer.active and "⏹ Stop observing" or "👁 Observe"
+	B.ghost.Text = AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay"
+	B.clone.Text = Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)"
 	B.lend.Text = AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend"
+	B.pause.Text = AI.paused and "▶ Resume" or "⏸ Pause"
+	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
+		B[key].BackgroundTransparency = active and 0 or 0.45
+	end
 end
 
 -- Route all toasts through the GUI once it exists.
@@ -1680,11 +2589,13 @@ __factories["entrypoint"] = function()
 	Build the single executor file with:  python tools/bundle.py
 	Output:  executor/AdaptivityAI.lua  (run it in any executor)
 
-	Offline by design: no HTTP, no API key. Brains are saved per place
+	Offline by design: no HTTP, no API key. Brains are saved per game
 	through the executor's file API.
 
-	Keys (PC):  G observe | H ghost replay | K clone (curious) | F reclaim | J GUI
-	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|tokens|scan|triggers|status|help
+	Keys (PC):  G observe | H ghost replay | K clone (curious) | F reclaim | J panel
+	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status|help
+
+	Brains: every game can have many brains. Load one in the Brains tab; nothing loads automatically.
 ]]
 
 local Core = __require("modules/core")
@@ -1701,14 +2612,21 @@ local Commands = __require("modules/commands")
 local acc = { vision = 0, insight = 0, save = 0, profile = 0 }
 
 local function init()
-	Brain.load()
+	-- Settings + brain list only. No brain is loaded automatically.
+	local imported = Brain.init()
 	Perf.profile()
-	Core.Tokens.max = Core.Brain.cfg.tokens or 500
+	Core.Tokens.max = Core.Settings.tokens
 	UI.build()
 	Commands.bind()
-	task.wait(0.5)
-	Core.toast("AdaptivityAI V1 | Tier " .. Perf.tier .. " | 🪙 " .. math.floor(Core.Tokens.cur) .. "/" .. Core.Tokens.max)
-	print("[AdaptivityAI] Ready. Type /adapt help")
+	task.wait(0.4)
+	if imported > 0 then
+		UI.toast("📥 Imported " .. imported .. " brain(s) from the older version")
+	end
+	if not Brain.isActive() then
+		UI.showPage("brains")
+	end
+	Core.toast("AdaptivityAI V1 · " .. #Brain.list() .. " brain(s) saved")
+	print("[AdaptivityAI] Ready. Load a brain in the Brains tab, or type /adapt help")
 end
 
 Core.RunService.Heartbeat:Connect(function(dt)

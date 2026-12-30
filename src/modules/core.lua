@@ -33,15 +33,24 @@ Core.AI = { mode = "idle", learning = false, paused = false, persona = "Mirror" 
 -- Recent action window (short-term memory used by goal inference).
 Core.WM = {}
 
--- Persistent brain. Replaced wholesale by Brain.load() when a save exists.
+-- Global settings (survive every brain). Saved to AdaptivityAI/settings.json.
+Core.Settings = {
+	theme = "light",
+	tokens = 500,
+	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
+}
+
+-- The active brain. Brain.lua owns this table; it is inactive until the user
+-- loads or creates one. Nothing is learned or saved while inactive.
 Core.Brain = {
-	v = "1.0",
-	places = {},
-	cfg = {
-		theme = "light",
-		tokens = 500,
-		keys = { reclaim = "F", observe = "G", ghost = "H", clone = "K", gui = "J" },
-	},
+	active = false,
+	id = nil,
+	name = "",
+	placeId = tostring(game.PlaceId),
+	placeName = "",
+	created = 0,
+	updated = 0,
+	data = {},
 }
 
 -- Replaced by the UI module once the GUI exists. Until then, print.
@@ -183,6 +192,14 @@ end
 function Core.Exec.makeDir(path)
 	if makefolder and not Core.Exec.isDir(path) then
 		pcall(makefolder, path)
+	end
+end
+
+function Core.Exec.delete(path)
+	if delfile then
+		if Core.Exec.isFile(path) then pcall(delfile, path) end
+	elseif writefile then
+		pcall(writefile, path, "")
 	end
 end
 

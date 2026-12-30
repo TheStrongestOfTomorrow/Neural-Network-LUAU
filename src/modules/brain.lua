@@ -1,6 +1,15 @@
 -- brain.lua
--- Persistent memory: one JSON brain per place, stored through executor file APIs.
--- Offline by design: no HTTP, no keys, nothing leaves the machine.
+-- Brain manager. A brain is one saved memory. A game can have many brains,
+-- and every brain is kept until you delete it. Nothing loads automatically:
+-- you pick a brain in the Brains tab. Learning and replay need a loaded brain.
+--
+-- Disk layout (executor workspace, offline):
+--   AdaptivityAI/settings.json      theme, token cap, keybinds
+--   AdaptivityAI/index.json         brain list (metadata shown in the UI)
+--   AdaptivityAI/brains/<id>.json   one brain's full memory
+
+local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local Core = require(script.Parent.core)
 local Learning = require(script.Parent.learning)
@@ -8,46 +17,416 @@ local Perf = require(script.Parent.perf)
 
 local Brain = {}
 
-local DIR = "AdaptivityAI"
-local MENTAL_CAP = 2000 -- max mental-map cells kept per place
-local pid = tostring(game.PlaceId)
-Brain.pid = pid
+local ROOT = "AdaptivityAI"
+local DIR = ROOT .. "/brains"
+local INDEX = ROOT .. "/index.json"
+local SETTINGS = ROOT .. "/settings.json"
+local MENTAL_CAP = 2000 -- max mental-map cells kept per brain
+local PID = tostring(game.PlaceId)
 
-local function placeName()
+-- ============================================================
+-- Helpers
+-- ============================================================
+
+local function encode(v)
+	local ok, s = pcall(HttpService.JSONEncode, HttpService, v)
+	if ok then
+		return s
+	end
+	return nil
+end
+
+local function decode(s)
+	if type(s) ~= "string" or s == "" then
+		return nil
+	end
+	local ok, v = pcall(HttpService.JSONDecode, HttpService, s)
+	if ok and type(v) == "table" then
+		return v
+	end
+	return nil
+end
+
+local function readJson(path)
+	if not Core.Exec.isFile(path) then
+		return nil
+	end
+	return decode(Core.Exec.read(path))
+end
+
+local function writeJson(path, v)
+	local s = encode(v)
+	if s then
+		Core.Exec.write(path, s)
+		return true
+	end
+	return false
+end
+
+local function newId()
+	local ok, g = pcall(function()
+		return HttpService:GenerateGUID(false)
+	end)
+	if ok and type(g) == "string" then
+		return (string.gsub(g, "[^%w]", ""))
+	end
+	return "b" .. tostring(os.time()) .. tostring(math.random(100000, 999999))
+end
+
+-- Place name is fetched once, during init (yielding is only safe there).
+local placeNameCache = nil
+function Brain.placeName()
+	if placeNameCache then
+		return placeNameCache
+	end
 	local ok, info = pcall(function()
-		return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+		return MarketplaceService:GetProductInfo(game.PlaceId)
 	end)
 	if ok and info and info.Name then
-		return info.Name
+		placeNameCache = info.Name
+		return placeNameCache
 	end
-	return "Unknown"
+	return "Place " .. PID
 end
 
--- Fill any missing field so older saves keep working after upgrades.
-local function normalizePlace(pl)
-	pl.name = pl.name or placeName()
-	pl.sess = pl.sess or {}
-	pl.mental = pl.mental or {}
-	pl.macros = pl.macros or {}
-	pl.known = pl.known or {}
-	pl.conf = pl.conf or { move = 0, ui = 0, seq = 0 }
-	pl.totalActions = pl.totalActions or 0
-	pl.updated = pl.updated or os.time()
-	return pl
+local function newData()
+	return {
+		sess = {},
+		mental = {},
+		macros = {},
+		known = {},
+		conf = { move = 0, ui = 0, seq = 0 },
+		totalActions = 0,
+		updated = os.time(),
+	}
 end
 
+-- Fill any missing field so older saves keep working.
+local function normalize(d)
+	d = d or {}
+	d.sess = d.sess or {}
+	d.mental = d.mental or {}
+	d.macros = d.macros or {}
+	d.known = d.known or {}
+	d.conf = d.conf or {}
+	d.conf.move = d.conf.move or 0
+	d.conf.ui = d.conf.ui or 0
+	d.conf.seq = d.conf.seq or 0
+	d.totalActions = d.totalActions or 0
+	d.updated = d.updated or os.time()
+	return d
+end
+
+-- Normalize, then derive totals from the sessions. Returns the same table.
+local function derived(d)
+	d = normalize(d)
+	Brain.recalc(d)
+	return d
+end
+
+local function blankActive()
+	return {
+		active = false,
+		id = nil,
+		name = "",
+		placeId = PID,
+		placeName = placeNameCache or ("Place " .. PID),
+		created = 0,
+		updated = 0,
+		data = newData(),
+	}
+end
+
+Core.Brain = blankActive()
+
+-- ============================================================
+-- Index (list of brains) and files
+-- ============================================================
+
+Brain.index = { migrated = false, brains = {} }
+
+local function saveIndex()
+	writeJson(INDEX, Brain.index)
+end
+
+local function findMeta(id)
+	for i, m in ipairs(Brain.index.brains) do
+		if m.id == id then
+			return m, i
+		end
+	end
+	return nil, nil
+end
+
+local function metaOf(b)
+	local d = b.data
+	return {
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		sessions = #d.sess,
+		actions = d.totalActions or 0,
+		conf = math.floor(d.conf.seq or 0),
+	}
+end
+
+local function upsertMeta(b)
+	local _, i = findMeta(b.id)
+	local meta = metaOf(b)
+	if i then
+		Brain.index.brains[i] = meta
+	else
+		table.insert(Brain.index.brains, meta)
+	end
+end
+
+local function brainPath(id)
+	return DIR .. "/" .. id .. ".json"
+end
+
+local function writeBrain(b)
+	return writeJson(brainPath(b.id), {
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		data = b.data,
+	})
+end
+
+-- ============================================================
+-- Settings
+-- ============================================================
+
+function Brain.loadSettings()
+	local s = readJson(SETTINGS)
+	if not s then
+		return
+	end
+	if type(s.theme) == "string" then
+		Core.Settings.theme = s.theme
+	end
+	if type(s.tokens) == "number" then
+		Core.Settings.tokens = math.clamp(s.tokens, 100, 2000)
+	end
+	if type(s.keys) == "table" then
+		for k in pairs(Core.Settings.keys) do
+			if type(s.keys[k]) == "string" then
+				Core.Settings.keys[k] = s.keys[k]
+			end
+		end
+	end
+end
+
+function Brain.saveSettings()
+	writeJson(SETTINGS, Core.Settings)
+end
+
+-- ============================================================
+-- Migration: older single-file brains (brain_<placeId>.json)
+-- Imported once as separate brains. Old files are left on disk untouched.
+-- ============================================================
+
+local function importLegacy()
+	if Brain.index.migrated then
+		return 0
+	end
+	local files = {}
+	if listfiles then
+		local ok, list = pcall(listfiles, ROOT)
+		if ok and type(list) == "table" then
+			for _, p in ipairs(list) do
+				if type(p) == "string" and string.match(p, "brain_%d+%.json$") then
+					table.insert(files, p)
+				end
+			end
+		end
+	end
+	local single = ROOT .. "/brain_" .. PID .. ".json"
+	if #files == 0 and Core.Exec.isFile(single) then
+		table.insert(files, single)
+	end
+
+	local count = 0
+	for _, path in ipairs(files) do
+		local raw = readJson(path)
+		if raw then
+			if type(raw.cfg) == "table" then
+				if type(raw.cfg.theme) == "string" then
+					Core.Settings.theme = raw.cfg.theme
+				end
+				if type(raw.cfg.tokens) == "number" then
+					Core.Settings.tokens = math.clamp(raw.cfg.tokens, 100, 2000)
+				end
+			end
+			if type(raw.places) == "table" then
+				for pid, pl in pairs(raw.places) do
+					if type(pl) == "table" then
+						local name = pl.name or ("Place " .. tostring(pid))
+						local now = os.time()
+						local b = {
+							id = newId(),
+							name = name .. " (imported)",
+							placeId = tostring(pid),
+							placeName = name,
+							created = now,
+							updated = pl.updated or now,
+							data = derived(pl),
+						}
+						writeBrain(b)
+						upsertMeta(b)
+						count += 1
+					end
+				end
+			end
+		end
+	end
+	Brain.index.migrated = true
+	saveIndex()
+	return count
+end
+
+-- ============================================================
+-- Public API
+-- ============================================================
+
+-- Call once at startup. Loads settings and the index. Loads NO brain.
+function Brain.init()
+	Core.Exec.makeDir(ROOT)
+	Core.Exec.makeDir(DIR)
+	Brain.placeName() -- resolve the game name while yielding is allowed
+	Core.Brain = blankActive()
+
+	Brain.loadSettings()
+	local idx = readJson(INDEX)
+	if idx and type(idx.brains) == "table" then
+		idx.migrated = idx.migrated and true or false
+		Brain.index = idx
+	end
+	local imported = importLegacy()
+	Brain.saveSettings()
+	return imported
+end
+
+function Brain.isActive()
+	return Core.Brain.active == true
+end
+
+-- Brains for the list. This game first, then most recently used.
+function Brain.list()
+	local out = {}
+	for _, m in ipairs(Brain.index.brains) do
+		table.insert(out, m)
+	end
+	table.sort(out, function(a, b)
+		local ah, bh = a.placeId == PID, b.placeId == PID
+		if ah ~= bh then
+			return ah
+		end
+		return (a.updated or 0) > (b.updated or 0)
+	end)
+	return out
+end
+
+-- Create a new brain for the current game and make it active.
+-- Existing brains are kept. The current brain is saved first.
+function Brain.create(name)
+	if Brain.isActive() then
+		Brain.save()
+	end
+	local now = os.time()
+	local count = 0
+	for _, m in ipairs(Brain.index.brains) do
+		if m.placeId == PID then
+			count += 1
+		end
+	end
+	local b = {
+		id = newId(),
+		name = (name and name ~= "") and name or ("Brain #" .. (count + 1)),
+		placeId = PID,
+		placeName = Brain.placeName(),
+		created = now,
+		updated = now,
+		data = newData(),
+	}
+	writeBrain(b)
+	upsertMeta(b)
+	saveIndex()
+	Core.Brain = {
+		active = true,
+		id = b.id,
+		name = b.name,
+		placeId = b.placeId,
+		placeName = b.placeName,
+		created = b.created,
+		updated = b.updated,
+		data = b.data,
+	}
+	return b.id
+end
+
+-- Load a saved brain by id. Saves the current brain first.
+function Brain.activate(id)
+	local meta = findMeta(id)
+	if not meta then
+		return false, "that brain no longer exists"
+	end
+	local raw = readJson(brainPath(id))
+	if not raw or type(raw.data) ~= "table" then
+		return false, "brain file is missing or damaged"
+	end
+	if Brain.isActive() then
+		Brain.save()
+	end
+	Core.Brain = {
+		active = true,
+		id = id,
+		name = raw.name or meta.name,
+		placeId = raw.placeId or meta.placeId,
+		placeName = raw.placeName or meta.placeName,
+		created = raw.created or meta.created,
+		updated = raw.updated or meta.updated,
+		-- Totals are derived from the sessions, so never trust stored counters.
+		data = derived(raw.data),
+	}
+	return true
+end
+
+-- Save and deactivate. Nothing is learned until another brain is loaded.
+function Brain.unload()
+	if Brain.isActive() then
+		Brain.save()
+	end
+	Core.Brain = blankActive()
+end
+
+-- Delete a brain file and its index entry (unloads it first if active).
+function Brain.delete(id)
+	if Brain.isActive() and Core.Brain.id == id then
+		Brain.unload()
+	end
+	local _, i = findMeta(id)
+	if i then
+		table.remove(Brain.index.brains, i)
+	end
+	Core.Exec.delete(brainPath(id))
+	saveIndex()
+end
+
+-- The data table the learning modules write into. Always a table, even when
+-- inactive; the inactive one is never saved and learning is blocked.
 function Brain.ensurePlace()
-	local db = Core.Brain
-	local pl = db.places[pid]
-	if not pl then
-		pl = {}
-		db.places[pid] = pl
-	end
-	return normalizePlace(pl)
+	return Core.Brain.data
 end
 
--- Recompute confidence and the set of known action types from recorded sessions.
--- Confidence gates Clone and Ghost, so it must reflect real data (not stay at 0).
+-- Confidence and known action types, recomputed from recorded sessions.
+-- Confidence gates Clone and Ghost, so it must reflect real data.
 function Brain.recalc(pl)
 	pl = pl or Brain.ensurePlace()
 	local moveN, uiN, totalN = 0, 0, 0
@@ -73,7 +452,7 @@ function Brain.recalc(pl)
 	return pl.conf.seq
 end
 
--- Mental map: remember where the player has been (spatially hashed).
+-- Mental map: where the player has been (spatially hashed).
 function Brain.mark(pos, tag)
 	local pl = Brain.ensurePlace()
 	local k = Perf.spatialHash(pos)
@@ -108,40 +487,16 @@ local function capMental(pl)
 	end
 end
 
-function Brain.load()
-	Core.Exec.makeDir(DIR)
-	local path = DIR .. "/brain_" .. pid .. ".json"
-	local raw = Core.Exec.isFile(path) and Core.Exec.read(path)
-	if not raw then
-		return false
-	end
-	local ok, data = pcall(Core.HttpService.JSONDecode, Core.HttpService, raw)
-	if not ok or type(data) ~= "table" then
-		return false
-	end
-	data.places = data.places or {}
-	data.cfg = data.cfg or {}
-	-- Merge defaults so newly added settings exist in old saves.
-	local defaults = Core.Brain.cfg
-	for k, v in pairs(defaults) do
-		if data.cfg[k] == nil then
-			data.cfg[k] = v
-		end
-	end
-	data.cfg.keys = data.cfg.keys or {}
-	for k, v in pairs(defaults.keys) do
-		if data.cfg.keys[k] == nil then
-			data.cfg.keys[k] = v
-		end
-	end
-	Core.Brain = data
-	return true
-end
-
+-- Save the active brain. Does nothing when no brain is loaded.
 function Brain.save()
+	local B = Core.Brain
+	if not B.active then
+		return false
+	end
 	local T = Core.Tokens
-	local pl = Brain.ensurePlace()
+	local pl = B.data
 	pl.updated = os.time()
+	B.updated = pl.updated
 	Brain.recalc(pl)
 	-- Low tokens: compact memory, keeping the richest sessions.
 	if T.cur < T.max * 0.2 then
@@ -156,10 +511,10 @@ function Brain.save()
 	end
 	capMental(pl)
 	Core.tokensSpend(T.cost.save)
-	local ok, encoded = pcall(Core.HttpService.JSONEncode, Core.HttpService, Core.Brain)
-	if ok then
-		Core.Exec.write(DIR .. "/brain_" .. pid .. ".json", encoded)
-	end
+	writeBrain(B)
+	upsertMeta(B)
+	saveIndex()
+	return true
 end
 
 return Brain

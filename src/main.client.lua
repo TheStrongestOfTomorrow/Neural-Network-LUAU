@@ -5,11 +5,13 @@
 	Build the single executor file with:  python tools/bundle.py
 	Output:  executor/AdaptivityAI.lua  (run it in any executor)
 
-	Offline by design: no HTTP, no API key. Brains are saved per place
+	Offline by design: no HTTP, no API key. Brains are saved per game
 	through the executor's file API.
 
-	Keys (PC):  G observe | H ghost replay | K clone (curious) | F reclaim | J GUI
-	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|tokens|scan|triggers|status|help
+	Keys (PC):  G observe | H ghost replay | K clone (curious) | F reclaim | J panel
+	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status|help
+
+	Brains: every game can have many brains. Load one in the Brains tab; nothing loads automatically.
 ]]
 
 local Core = require(script.Parent.modules.core)
@@ -26,14 +28,21 @@ local Commands = require(script.Parent.modules.commands)
 local acc = { vision = 0, insight = 0, save = 0, profile = 0 }
 
 local function init()
-	Brain.load()
+	-- Settings + brain list only. No brain is loaded automatically.
+	local imported = Brain.init()
 	Perf.profile()
-	Core.Tokens.max = Core.Brain.cfg.tokens or 500
+	Core.Tokens.max = Core.Settings.tokens
 	UI.build()
 	Commands.bind()
-	task.wait(0.5)
-	Core.toast("AdaptivityAI V1 | Tier " .. Perf.tier .. " | 🪙 " .. math.floor(Core.Tokens.cur) .. "/" .. Core.Tokens.max)
-	print("[AdaptivityAI] Ready. Type /adapt help")
+	task.wait(0.4)
+	if imported > 0 then
+		UI.toast("📥 Imported " .. imported .. " brain(s) from the older version")
+	end
+	if not Brain.isActive() then
+		UI.showPage("brains")
+	end
+	Core.toast("AdaptivityAI V1 · " .. #Brain.list() .. " brain(s) saved")
+	print("[AdaptivityAI] Ready. Load a brain in the Brains tab, or type /adapt help")
 end
 
 Core.RunService.Heartbeat:Connect(function(dt)

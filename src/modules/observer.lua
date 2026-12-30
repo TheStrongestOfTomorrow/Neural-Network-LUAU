@@ -18,6 +18,10 @@ function Observer.start()
 	if Observer.active then
 		return
 	end
+	if not Brain.isActive() then
+		Core.toast("🧠 Load or create a brain first (Brains tab)")
+		return false
+	end
 	Observer.active = true
 	AI.learning = true
 	AI.mode = "observing"
