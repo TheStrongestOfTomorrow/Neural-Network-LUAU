@@ -146,7 +146,11 @@ HttpService.JSONDecode = function(self, s) return __py_jsondec(s) end
 HttpService.GenerateGUID = function(self) return __py_guid() end
 MarketplaceService = makeService("MarketplaceService")
 MarketplaceService.GetProductInfo = function(self, id) return { Name = "Test Game" } end
+local vim = makeService("VirtualInputManager")
+vim.SendKeyEvent = function(self, down, code) table.insert(__keys, { down = down, code = code }) end
+vim.SendMouseButtonEvent = function() end
 local services = {
+	VirtualInputManager = vim,
 	Players = Players, RunService = RunService, UserInputService = UserInput,
 	TweenService = makeService("TweenService"), HttpService = HttpService,
 	PathfindingService = makeService("PathfindingService"), MarketplaceService = MarketplaceService,
@@ -175,6 +179,7 @@ listfiles = __py_listfiles
 hookfunction = nil
 gcinfo = nil
 __fired = {}
+__keys = {}
 firesignal = function(sig)
 	table.insert(__fired, { name = sig.name, owner = sig.owner })
 end

@@ -1009,6 +1009,23 @@ function Commands.bind()
 		end)
 	end
 
+	-- Keyboard presses while observing. Our own hotkeys and typing (gameProcessed) are skipped.
+	Core.UserInput.InputBegan:Connect(function(i, gp)
+		if gp or not Observer.active then
+			return
+		end
+		if i.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+		local name = i.KeyCode.Name
+		for _, ours in pairs(Core.Settings.keys) do
+			if ours == name then
+				return
+			end
+		end
+		Observer.recordKey(name)
+	end)
+
 	-- GUI presses while observing: any game button under the pointer is learned.
 	-- gameProcessed is ignored on purpose: a button press is usually "handled" by the
 	-- game, and that handled press is exactly the one we want to learn.
@@ -1380,6 +1397,34 @@ function Core.guiDiff(before, after)
 	return d
 end
 
+-- Numeric leaderstats (coins, XP, ...): name -> value. Most games show progress here.
+function Core.statSnapshot()
+	local out = {}
+	local ls = Core.LocalPlayer:FindFirstChild("leaderstats")
+	if not ls then
+		return out
+	end
+	for _, v in ipairs(ls:GetChildren()) do
+		if v:IsA("IntValue") or v:IsA("NumberValue") then
+			out[v.Name] = v.Value
+		end
+	end
+	return out
+end
+
+-- Press and release a keyboard key. Uses the executor's VirtualInputManager.
+function Core.pressKey(name)
+	return pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		local code = Enum.KeyCode[name]
+		vim:SendKeyEvent(true, code, false, game)
+		task.spawn(function()
+			task.wait(0.05)
+			vim:SendKeyEvent(false, code, false, game)
+		end)
+	end)
+end
+
 return Core
 end
 
@@ -1400,6 +1445,13 @@ local AI = Core.AI
 local MIN_CONF = 25
 
 local function apply(a)
+	if a.type == "key" then
+		-- Keys drive the real character, so they only replay in lend mode.
+		if AI.mode == "lend" and a.data and a.data.key then
+			Core.pressKey(a.data.key)
+		end
+		return
+	end
 	if a.type == "ui_click" then
 		-- Press the same button again. Nothing happens if it is not on screen now.
 		local btn = a.data and Core.findButton(a.data.path)
@@ -1731,25 +1783,53 @@ function Observer.record(act, pos, data)
 	Insight.onAction(act)
 	return entry
 end
--- A GUI button was pressed. Record the press, then (after EFFECT_WINDOW) what it
--- did: panels that opened or closed, text that changed, remotes that fired, and
--- how far the player moved while it happened.
+-- Everything the player can see or measure right now. Diffed after a press
+-- to learn what the action did.
+local function snapshot()
+	local _, _, hum = Core.char()
+	return {
+		gui = Core.guiSnapshot(),
+		stats = Core.statSnapshot(),
+		health = hum and hum.Health or nil,
+	}
+end
+
+-- Start watching what an action does. Clicks and keys replace an open watch
+-- (they are rare); jumps wait for the open watch to finish (they are frequent).
+local function watch(entry, replace)
+	if Observer.pending and not replace then
+		return
+	end
+	Observer.finishEffect()
+	local _, hrp = Core.char()
+	Observer.pending = {
+		act = entry,
+		before = snapshot(),
+		pos = hrp and hrp.Position or nil,
+		t0 = os.clock(),
+	}
+end
+
+-- A GUI button was pressed: record it, then watch what it does.
 function Observer.recordPress(btn)
 	if not Observer.sess then
 		return
 	end
-	Observer.finishEffect() -- close out the previous press first
 	local entry = Observer.record("ui_click", nil, { path = Core.instPath(btn), text = btn.Text or "" })
-	if not entry then
+	if entry then
+		watch(entry, true)
+	end
+end
+
+-- A keyboard key was pressed (not a hotkey of this script, not while typing).
+function Observer.recordKey(name)
+	if not Observer.sess then
 		return
 	end
-	local _, hrp = Core.char()
-	Observer.pending = {
-		act = entry,
-		before = Core.guiSnapshot(),
-		pos = hrp and hrp.Position or nil,
-		t0 = os.clock(),
-	}
+	local entry = Observer.record("key", nil, { key = name })
+	if entry then
+		watch(entry, true)
+	end
 end
 
 function Observer.finishEffect()
@@ -1758,7 +1838,8 @@ function Observer.finishEffect()
 		return
 	end
 	Observer.pending = nil
-	local d = Core.guiDiff(p.before, Core.guiSnapshot())
+	local now = snapshot()
+	local d = Core.guiDiff(p.before.gui, now.gui)
 	local _, hrp = Core.char()
 	local moved = 0
 	if hrp and p.pos then
@@ -1771,6 +1852,21 @@ function Observer.finishEffect()
 		end
 	end
 	table.sort(remotes)
+
+	-- Stat changes as "Coins +5" / "Coins -2", sorted by name.
+	local statNames, stats = {}, {}
+	for name in pairs(now.stats) do
+		table.insert(statNames, name)
+	end
+	table.sort(statNames)
+	for _, name in ipairs(statNames) do
+		local before, after = p.before.stats[name], now.stats[name]
+		if before ~= nil and before ~= after then
+			local delta = after - before
+			table.insert(stats, name .. (delta >= 0 and " +" or " ") .. tostring(delta))
+		end
+	end
+
 	local function cap(list)
 		local out = {}
 		for i = 1, math.min(#list, LIST_CAP) do
@@ -1778,13 +1874,18 @@ function Observer.finishEffect()
 		end
 		return out
 	end
-	p.act.data.effect = {
+	local effect = {
 		opened = cap(d.opened),
 		closed = cap(d.closed),
 		changed = cap(d.changed),
 		remotes = cap(remotes),
+		stats = cap(stats),
 		moved = moved,
 	}
+	if p.before.health and now.health and p.before.health ~= now.health then
+		effect.health = now.health - p.before.health
+	end
+	p.act.data.effect = effect
 end
 
 function Observer.tick(dt)
@@ -1815,7 +1916,7 @@ function Observer.tick(dt)
 	if hum then
 		local airborne = hum.FloorMaterial == Enum.Material.Air
 		if airborne and not Observer.wasAir then
-			Observer.record("jump", hrp.Position)
+			watch(Observer.record("jump", hrp.Position), false)
 		end
 		Observer.wasAir = airborne
 	end

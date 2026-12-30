@@ -347,4 +347,32 @@ function Core.guiDiff(before, after)
 	return d
 end
 
+-- Numeric leaderstats (coins, XP, ...): name -> value. Most games show progress here.
+function Core.statSnapshot()
+	local out = {}
+	local ls = Core.LocalPlayer:FindFirstChild("leaderstats")
+	if not ls then
+		return out
+	end
+	for _, v in ipairs(ls:GetChildren()) do
+		if v:IsA("IntValue") or v:IsA("NumberValue") then
+			out[v.Name] = v.Value
+		end
+	end
+	return out
+end
+
+-- Press and release a keyboard key. Uses the executor's VirtualInputManager.
+function Core.pressKey(name)
+	return pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		local code = Enum.KeyCode[name]
+		vim:SendKeyEvent(true, code, false, game)
+		task.spawn(function()
+			task.wait(0.05)
+			vim:SendKeyEvent(false, code, false, game)
+		end)
+	end)
+end
+
 return Core

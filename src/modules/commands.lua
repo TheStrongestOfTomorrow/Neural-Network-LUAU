@@ -118,6 +118,23 @@ function Commands.bind()
 		end)
 	end
 
+	-- Keyboard presses while observing. Our own hotkeys and typing (gameProcessed) are skipped.
+	Core.UserInput.InputBegan:Connect(function(i, gp)
+		if gp or not Observer.active then
+			return
+		end
+		if i.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+		local name = i.KeyCode.Name
+		for _, ours in pairs(Core.Settings.keys) do
+			if ours == name then
+				return
+			end
+		end
+		Observer.recordKey(name)
+	end)
+
 	-- GUI presses while observing: any game button under the pointer is learned.
 	-- gameProcessed is ignored on purpose: a button press is usually "handled" by the
 	-- game, and that handled press is exactly the one we want to learn.

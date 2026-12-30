@@ -7,15 +7,19 @@ patterns per place, and replays what it learned once confidence is high enough.
 - **Offline.** No HTTP calls, no API keys, nothing leaves the machine.
 - **Per-place memory** saved as JSON through the executor file API.
 
-## Learning GUI buttons
+## What the brain learns
 
-While observing, every game button you press is recorded by its path (for example `Shop/Main/Buy`). For about 0.6 seconds after the press, the brain watches what it did:
+While observing, the brain records what you do and what it changes. Each action (a GUI button press, a key press, or a jump) opens a 0.6-second watch that records what it did:
 
+- **stats** that changed, from `leaderstats` (for example `Coins +5`)
+- **health** change
 - panels that **opened** or **closed**, and text that **changed** (for example `Gold: 10` → `Gold: 20`)
 - **remotes** that fired (only when the executor supports `hookfunction`)
 - how far **you moved** during that time
 
-Replay presses the same button again by its path, through `firesignal` on its click events, or a real mouse click if `firesignal` is missing. Buttons in our own panel are never learned.
+Replay presses the same button again by its path, through `firesignal` on its click events, or a real mouse click if `firesignal` is missing. Keys replay through `VirtualInputManager`, but only in lend mode, since they move your real character. Buttons in our own panel and this script's hotkeys are never learned.
+
+Not learned yet: movement's effect on the world (touching parts, doors, pickups), and anything the game shows only in 3D.
 
 ## Brains
 
@@ -43,7 +47,7 @@ src/modules/core.lua       shared state, tokens, executor file wrappers (leaf)
 src/modules/perf.lua       measured FPS -> quality tier, frame budget, spatial hash
 src/modules/learning.lua   quadratic reinforce / confidence / spatial math
 src/modules/brain.lua      per-place persistence, confidence recalculation, mental map
-src/modules/observer.lua   learns movement, sprints, jumps, and GUI button presses with their effects
+src/modules/observer.lua   learns movement, sprints, jumps, keys, and GUI button presses with their effects
 src/modules/insight.lua    macros (action bigrams), novelty anomalies, urgency, goals
 src/modules/clone.lua      curious clone: explores known places, learns crowd movement
 src/modules/ghost.lua      confidence-gated replay: ghost body or Lend (your character)

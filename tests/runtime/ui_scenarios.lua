@@ -125,5 +125,53 @@ check(#__fired == 0, "a missing button is skipped without error")
 Core.AI.mode = "idle"
 Ghost.replay = nil
 
+-- 9. Keys: a key press is learned, and its effect shows the stat it changed.
+local ls = make("Folder", "leaderstats", Core.LocalPlayer, {})
+local coins = make("IntValue", "Coins", ls, { Value = 0 })
+Observer.start()
+local keyInput = { UserInputType = Enum.UserInputType.Keyboard, KeyCode = { Name = "E" } }
+for _, fn in ipairs(__inputBegan) do
+	fn(keyInput, false)
+end
+check(Observer.pending ~= nil and Observer.pending.act.type == "key", "a key press opens an effect watch")
+check(Observer.pending.act.data.key == "E", "the key name is recorded")
+coins.Value = 5
+Observer.record("move", Vector3.new(20, 0, 0), nil)
+Observer.record("move", Vector3.new(21, 0, 0), nil)
+local t2 = os.clock()
+while os.clock() - t2 < 0.7 do end
+__heartbeat(0.1)
+local keyAct
+for _, a in ipairs(Observer.sess.actions) do
+	if a.type == "key" then keyAct = a end
+end
+check(keyAct ~= nil and keyAct.data.effect ~= nil, "the key press has an effect record")
+check(keyAct.data.effect.stats[1] == "Coins +5", "effect: the stat it changed is recorded (Coins +5)")
+Observer.stop()
+
+-- Hotkeys of this script are never learned as game keys.
+Observer.start()
+local hotkey = { UserInputType = Enum.UserInputType.Keyboard, KeyCode = { Name = Core.Settings.keys.ghost } }
+for _, fn in ipairs(__inputBegan) do
+	fn(hotkey, false)
+end
+check(Observer.pending == nil, "our own hotkeys are not learned")
+Observer.stop()
+
+-- Keys replay only in lend mode (they drive the real character).
+local keySess = Core.Brain.data.sess[#Core.Brain.data.sess]
+__keys = {}
+Core.AI.mode = "ghost"
+Ghost.replay = { sess = keySess, idx = 1, clock = 0 }
+Ghost.tick(1)
+check(#__keys == 0, "keys do not replay in ghost mode")
+Core.AI.mode = "lend"
+Ghost.replay = { sess = keySess, idx = 1, clock = 0 }
+Ghost.tick(1)
+check(__keys[1] ~= nil and __keys[1].down == true and __keys[1].code == "KeyCode.E", "keys replay in lend mode (press E)")
+check(__keys[2] ~= nil and __keys[2].down == false, "the key is released after the press")
+Core.AI.mode = "idle"
+Ghost.replay = nil
+
 Brain.unload()
 print("ALL UI TESTS PASSED")

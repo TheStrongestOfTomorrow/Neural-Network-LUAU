@@ -14,6 +14,13 @@ local AI = Core.AI
 local MIN_CONF = 25
 
 local function apply(a)
+	if a.type == "key" then
+		-- Keys drive the real character, so they only replay in lend mode.
+		if AI.mode == "lend" and a.data and a.data.key then
+			Core.pressKey(a.data.key)
+		end
+		return
+	end
 	if a.type == "ui_click" then
 		-- Press the same button again. Nothing happens if it is not on screen now.
 		local btn = a.data and Core.findButton(a.data.path)
