@@ -8,7 +8,7 @@ local Brain = require(script.Parent.brain)
 local Insight = { urgency = 0, goal = "explore", anomalies = {}, prev = nil }
 
 local WINDOW = 15
-local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", touch = "interact", jump = "combat" }
+local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", touch = "interact", jump = "combat", attack = "combat", hurt = "escape" }
 
 -- Called once per observed action (single funnel from the observer).
 function Insight.onAction(act)

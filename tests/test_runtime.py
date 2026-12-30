@@ -102,6 +102,9 @@ class RuntimeTests(unittest.TestCase):
     def test_world_touch_learning_and_replay(self):
         self.run_scenario("world_scenarios.lua")
 
+    def test_combat_learning_and_replay(self):
+        self.run_scenario("combat_scenarios.lua")
+
     def test_legacy_import(self):
         legacy = (RUNTIME / "legacy_fixture.json").read_text(encoding="utf-8")
         self.run_scenario("legacy_scenarios.lua", seed={"AdaptivityAI/brain_111.json": legacy})

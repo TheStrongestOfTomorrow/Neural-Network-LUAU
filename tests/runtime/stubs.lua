@@ -101,6 +101,14 @@ Inst.__index = function(t, k)
 	end
 	if k == "WaitForChild" then return function(self) return self end end
 	if k == "GetPlayers" then return function() return {} end end
+	if k == "Activated" then
+		-- Tests fire tool swings through __activatedFns[tool]().
+		return { name = k, owner = t, Connect = function(self, fn)
+			__activatedFns = __activatedFns or {}
+			__activatedFns[self.owner] = fn
+			return { Disconnect = function() end }
+		end }
+	end
 	if k == "Touched" then
 		-- Tests fire touches through __touchFns[part](other).
 		return { owner = t, Connect = function(self, fn)
@@ -159,6 +167,7 @@ HttpService.JSONDecode = function(self, s) return __py_jsondec(s) end
 HttpService.GenerateGUID = function(self) return __py_guid() end
 MarketplaceService = makeService("MarketplaceService")
 MarketplaceService.GetProductInfo = function(self, id) return { Name = "Test Game" } end
+__activated = 0
 local vim = makeService("VirtualInputManager")
 vim.SendKeyEvent = function(self, down, code) table.insert(__keys, { down = down, code = code }) end
 vim.SendMouseButtonEvent = function() end

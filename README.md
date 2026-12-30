@@ -32,6 +32,13 @@ While observing, every world part the character touches is recorded by its path 
 
 Replay walks the character to the part's current position, or to where it was if the part is gone, so the game's own `Touched` event fires. Your own body is never learned. A part touched again within 1.5 seconds is not learned twice.
 
+## Combat
+
+- **Swings:** every swing of your equipped tool is recorded with the nearest enemy (a Model with a Humanoid that is not a player). The effect window records how much that enemy's health dropped and whether it died.
+- **Damage taken:** each health drop is recorded with its size and how near the nearest enemy was. Damage is learned, never replayed.
+- **Replay (lend mode only):** the brain walks to the nearest living enemy within 15 studs, and swings the equipped tool only when one is within 8 studs. Ghost mode never swings, because swings use the real tool.
+- Other players' characters are never treated as enemies.
+
 ## Brains
 
 Every game can have **many brains**. Each brain is one saved memory, and every brain is kept until you delete it.

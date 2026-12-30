@@ -53,6 +53,8 @@ Update it when a phase finishes.
 - ✅ Learn world parts the character touches: pickups (gone), doors (canCollide, moved), transparency changes.
 - ✅ Replay touches by walking to the part (or its recorded spot).
 - 🟡 Verified by runtime tests only; not yet run in a live game.
+- ✅ Combat: swings and the enemy they hit (health drop, kills); damage taken with distance; replay swings in lend mode.
+- 🟡 Combat verified by runtime tests only. Real NPC health bars, blocks, and cooldown-gated tools are not modeled.
 - ⬜ Learn parts that change without being touched (moving platforms, timers).
 
 ## Phase 3: Quality and performance

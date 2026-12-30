@@ -14,6 +14,32 @@ local AI = Core.AI
 local MIN_CONF = 25
 
 local function apply(a)
+	if a.type == "hurt" then
+		-- Taking damage is learned, not replayed: the game decides when you are hit.
+		return
+	end
+	if a.type == "attack" then
+		-- Swings use the real tool, so they replay in lend mode only.
+		if AI.mode ~= "lend" then
+			return
+		end
+		local char = Core.LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local tool = char and char:FindFirstChildOfClass("Tool")
+		if not tool then
+			return
+		end
+		local dist, _, _, enemyHrp = Core.nearestEnemy(15)
+		if hum and enemyHrp then
+			hum:MoveTo(enemyHrp.Position)
+		end
+		if dist and dist <= 8 then -- only swing when an enemy is in reach
+			pcall(function()
+				tool:Activate()
+			end)
+		end
+		return
+	end
 	if a.type == "key" then
 		-- Keys drive the real character, so they only replay in lend mode.
 		if AI.mode == "lend" and a.data and a.data.key then

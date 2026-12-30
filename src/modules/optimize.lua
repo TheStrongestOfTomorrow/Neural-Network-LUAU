@@ -26,7 +26,7 @@ Optimize.METHODS = {
 	{
 		id = "moe",
 		name = "Mixture of experts",
-		desc = "Splits actions into movement, interact and explore experts. Each replay follows the expert that fits the current goal.",
+		desc = "Splits actions into movement, interact, explore and combat experts. Each replay follows the expert that fits the current goal.",
 	},
 	{
 		id = "compact",
@@ -36,11 +36,12 @@ Optimize.METHODS = {
 }
 
 -- Expert membership by action type. Order is fixed so ties resolve the same way.
-Optimize.EXPERT_ORDER = { "movement", "interact", "explore" }
+Optimize.EXPERT_ORDER = { "movement", "interact", "explore", "combat" }
 Optimize.EXPERTS = {
 	movement = { move = true, sprint = true, jump = true },
 	interact = { ui_click = true, touch = true },
 	explore = { curious_move = true, crowd_move = true },
+	combat = { attack = true, hurt = true },
 }
 
 -- Which expert a goal asks for.
@@ -48,7 +49,7 @@ local GOAL_EXPERT = {
 	explore = "explore",
 	escape = "movement",
 	interact = "interact",
-	combat = "movement",
+	combat = "combat",
 	idle = "explore",
 }
 

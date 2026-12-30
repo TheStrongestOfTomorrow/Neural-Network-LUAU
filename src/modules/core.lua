@@ -407,4 +407,36 @@ function Core.findWorld(path)
 	return cur
 end
 
+-- The nearest living NPC-style enemy within maxDist: a Model with a Humanoid
+-- and a root part, not our character, and not another player's character.
+-- Returns distance, model, humanoid, root part; or nil.
+function Core.nearestEnemy(maxDist)
+	local me, myHrp = Core.char()
+	if not myHrp then
+		return nil
+	end
+	local players = {}
+	for _, pl in ipairs(Core.Players:GetPlayers()) do
+		if pl.Character then
+			players[pl.Character] = true
+		end
+	end
+	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Humanoid") and d.Health > 0 then
+			local m = d.Parent
+			if m and m ~= me and not players[m] then
+				local hrp = m:FindFirstChild("HumanoidRootPart")
+				if hrp then
+					local dist = (hrp.Position - myHrp.Position).Magnitude
+					if dist <= maxDist and (bestD == nil or dist < bestD) then
+						bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
+					end
+				end
+			end
+		end
+	end
+	return bestD, bestModel, bestHum, bestHrp
+end
+
 return Core
