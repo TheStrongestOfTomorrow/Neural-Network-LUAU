@@ -1,314 +1,165 @@
--- brain.lua - Main Brain State Manager
--- Manages all AI components and coordinates learning/generation
+-- brain.lua
+-- Persistent memory: one JSON brain per place, stored through executor file APIs.
+-- Offline by design: no HTTP, no keys, nothing leaves the machine.
 
-local Models = require(script.Parent.models)
-local Markov = require(script.Parent.markov)
-local Bayes = require(script.Parent.bayes)
-local Utils = require(script.Parent.utils)
-local NeuralLM = require(script.Parent.neural_lm)
-local NeuralWeights = require(script.Parent.neural_weights)
+local Core = require(script.Parent.core)
+local Learning = require(script.Parent.learning)
+local Perf = require(script.Parent.perf)
 
 local Brain = {}
-Brain.__index = Brain
 
---- Create a new brain instance for a model
----@param modelKey string Key of the model to use
----@return Brain
-function Brain.new(modelKey)
-	local self = setmetatable({}, Brain)
+local DIR = "AdaptivityAI"
+local MENTAL_CAP = 2000 -- max mental-map cells kept per place
+local pid = tostring(game.PlaceId)
+Brain.pid = pid
 
-	self.modelKey = modelKey or "flash"
-	self.config = Models[self.modelKey]
-
-	-- Initialize components
-	self.markov = Markov.new(self.config)
-	self.bayes = Bayes.new()
-	self.neural = type(NeuralWeights) == "table" and NeuralLM.new(NeuralWeights) or nil
-
-	-- Memory and context
-	self.memory = {}
-	self.contextTokens = 0
-	self.totalInputTokens = 0
-	self.totalOutputTokens = 0
-
-	-- Sessions
-	self.sessions = {}
-	self.currentSessionId = nil
-
-	-- Sentiment lexicon (simplified)
-	self.sentiment = {
-		pos = {"good", "great", "awesome", "love", "happy", "yes", "sure", "nice"},
-		neg = {"bad", "hate", "sad", "angry", "no", "never", "terrible"}
-	}
-
-	-- Experts registry (Mixture of Experts)
-	self.experts = {
-		general = {keywords = {}, responses = {}},
-		greeting = {keywords = {"hi", "hello", "hey", "sup", "yo"}, responses = {}},
-		farewell = {keywords = {"bye", "goodbye", "see ya", "later"}, responses = {}},
-		question = {keywords = {"what", "why", "how", "when", "where", "who"}, responses = {}},
-		compliment = {keywords = {"cool", "awesome", "amazing", "great"}, responses = {}},
-	}
-
-	return self
+local function placeName()
+	local ok, info = pcall(function()
+		return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+	end)
+	if ok and info and info.Name then
+		return info.Name
+	end
+	return "Unknown"
 end
 
---- Process and learn from input text
----@param text string
----@param intent? string
-function Brain:learn(text, intent)
-	intent = intent or "general"
-
-	-- Learn with Markov chains
-	self.markov:learn(text, self.config.learningRate)
-
-	-- Learn with Bayes classifier
-	self.bayes:learn(text, intent)
-
-	-- Update token counts
-	local tokens = Utils.countTokens(text)
-	self.totalInputTokens += tokens
-	self:updateContextTokens(tokens)
+-- Fill any missing field so older saves keep working after upgrades.
+local function normalizePlace(pl)
+	pl.name = pl.name or placeName()
+	pl.sess = pl.sess or {}
+	pl.mental = pl.mental or {}
+	pl.macros = pl.macros or {}
+	pl.known = pl.known or {}
+	pl.conf = pl.conf or { move = 0, ui = 0, seq = 0 }
+	pl.totalActions = pl.totalActions or 0
+	pl.updated = pl.updated or os.time()
+	return pl
 end
 
---- Generate response to input
----@param input string
----@param mode? table Generation mode
----@return string
-function Brain:respond(input, mode)
-	mode = mode or self.config.modes[self.config.defaultMode]
-
-	-- Prefer the trained neural student when a validated checkpoint is bundled.
-	if self.neural and self.neural.trained then
-		local candidate = self.neural:generate(input, 160, mode.temperature)
-		if candidate and #candidate > 0 then
-			self:storeMemory(input, candidate, "neural")
-			self.totalOutputTokens += Utils.countTokens(candidate)
-			return candidate
-		end
+function Brain.ensurePlace()
+	local db = Core.Brain
+	local pl = db.places[pid]
+	if not pl then
+		pl = {}
+		db.places[pid] = pl
 	end
-
-	-- Bootstrap fallback stays available until a trained checkpoint is promoted.
-	-- Classify intent
-	local intent, confidence = self.bayes:classify(input, self.config.bayesSmoothing)
-
-	-- Route to appropriate expert
-	local expertResponse = self:getExpertResponse(intent, input)
-	if expertResponse then
-		return expertResponse
-	end
-
-	-- Generate with Markov chain
-	local candidate = self.markov:generate(input, self.config.maxTokens, mode)
-
-	-- Quality checks
-	if not self:isCoherent(candidate, mode) then
-		candidate = self:getFallbackResponse()
-	end
-
-	-- Store in memory
-	self:storeMemory(input, candidate, intent)
-
-	-- Update token counts
-	local tokens = Utils.countTokens(candidate)
-	self.totalOutputTokens += tokens
-
-	return candidate
+	return normalizePlace(pl)
 end
 
---- Get response from expert system
----@param intent string
----@param input string
----@return string?
-function Brain:getExpertResponse(intent, input)
-	local expert = self.experts[intent]
-	if not expert or #expert.keywords == 0 then return nil end
-
-	-- Check if input matches expert keywords
-	local inputLower = string.lower(input)
-	for _, keyword in ipairs(expert.keywords) do
-		if string.find(inputLower, keyword) then
-			-- Return learned response or generate one
-			if #expert.responses > 0 then
-				return expert.responses[math.random(1, #expert.responses)]
+-- Recompute confidence and the set of known action types from recorded sessions.
+-- Confidence gates Clone and Ghost, so it must reflect real data (not stay at 0).
+function Brain.recalc(pl)
+	pl = pl or Brain.ensurePlace()
+	local moveN, uiN, totalN = 0, 0, 0
+	local known = {}
+	for _, s in ipairs(pl.sess) do
+		for _, a in ipairs(s.actions or {}) do
+			totalN += 1
+			local t = a.type
+			known[t] = true
+			if t == "move" or t == "crowd_move" or t == "curious_move" then
+				moveN += 1
+			elseif t == "ui_click" then
+				uiN += 1
 			end
-			break
 		end
 	end
-
-	return nil
+	pl.known = known
+	pl.totalActions = totalN
+	local sessions = math.max(1, #pl.sess)
+	pl.conf.move = Learning.confidence(moveN, sessions)
+	pl.conf.ui = Learning.confidence(uiN, sessions)
+	pl.conf.seq = Learning.confidence(totalN, sessions)
+	return pl.conf.seq
 end
 
---- Check if text is coherent
----@param text string
----@param mode table
----@return boolean
-function Brain:isCoherent(text, mode)
-	if not text or #text < 3 then return false end
-
-	local score = self.markov:score(text, mode)
-	local threshold = self.config.coherenceThreshold or 0.4
-
-	return score >= threshold
-end
-
---- Store memory of conversation
----@param input string
----@param output string
----@param intent string
-function Brain:storeMemory(input, output, intent)
-	table.insert(self.memory, {
-		input = input,
-		output = output,
-		intent = intent,
-		timestamp = os.time()
-	})
-
-	-- Limit memory size
-	while #self.memory > self.config.memorySlots do
-		table.remove(self.memory, 1)
-	end
-end
-
---- Get context from memory
----@return string
-function Brain:getContext()
-	if #self.memory == 0 then return "" end
-
-	local recent = self.memory[#self.memory]
-	if recent then
-		return "Previous: " .. recent.output
-	end
-
-	return ""
-end
-
---- Update context token count
----@param tokens number
-function Brain:updateContextTokens(tokens)
-	self.contextTokens += tokens
-
-	-- Trim if over limit
-	if self.contextTokens > self.config.contextLimit then
-		self:trimContext()
-	end
-end
-
---- Trim old memories to stay within context limit
-function Brain:trimContext()
-	while self.contextTokens > self.config.contextLimit and #self.memory > 0 do
-		local oldest = table.remove(self.memory, 1)
-		if oldest then
-			self.contextTokens -= Utils.countTokens(oldest.input .. " " .. oldest.output)
+-- Mental map: remember where the player has been (spatially hashed).
+function Brain.mark(pos, tag)
+	local pl = Brain.ensurePlace()
+	local k = Perf.spatialHash(pos)
+	local m = pl.mental[k]
+	if not m then
+		pl.mental[k] = { x = pos.X, y = pos.Y, z = pos.Z, visits = 1, tag = tag }
+	else
+		m.visits = (m.visits or 0) + 1
+		if m.visits > 5 then
+			m.tag = "safe"
 		end
 	end
 end
 
---- Get fallback response when generation fails
----@return string
-function Brain:getFallbackResponse()
-	local fallbacks = {
-		"That's interesting!",
-		"I see what you mean.",
-		"Tell me more about that.",
-		"Hmm, let me think about that.",
-		"Interesting point!",
-	}
-	return fallbacks[math.random(1, #fallbacks)]
-end
-
---- Calculate sentiment score of text
----@param text string
----@return number
-function Brain:sentimentScore(text)
-	local textLower = string.lower(text)
-	local score = 0
-
-	for _, word in ipairs(self.sentiment.pos) do
-		if string.find(textLower, word) then score += 1 end
+-- Drop single-visit cells until the map fits the cap.
+local function capMental(pl)
+	local n = 0
+	for _ in pairs(pl.mental) do
+		n += 1
 	end
-
-	for _, word in ipairs(self.sentiment.neg) do
-		if string.find(textLower, word) then score -= 1 end
+	if n <= MENTAL_CAP then
+		return
 	end
-
-	return score
-end
-
---- Create a new chat session
----@return string Session ID
-function Brain:newSession()
-	local sessionId = "session_" .. os.time()
-	self.currentSessionId = sessionId
-
-	self.sessions[sessionId] = {
-		id = sessionId,
-		title = "New Chat",
-		messages = {},
-		createdAt = os.time()
-	}
-
-	return sessionId
-end
-
---- Add message to current session
----@param text string
----@param role string "user" or "bot"
----@param intent? string
-function Brain:addToSession(text, role, intent)
-	if not self.currentSessionId then
-		self:newSession()
-	end
-
-	local session = self.sessions[self.currentSessionId]
-	if session then
-		table.insert(session.messages, {
-			role = role,
-			text = text,
-			intent = intent or "general",
-			timestamp = os.time()
-		})
-
-		-- Auto-generate title from first message
-		if #session.messages == 1 and role == "user" then
-			session.title = string.sub(text, 1, 30) .. (#text > 30 and "..." or "")
+	for k, v in pairs(pl.mental) do
+		if (v.visits or 0) <= 1 then
+			pl.mental[k] = nil
+			n -= 1
+			if n <= MENTAL_CAP then
+				break
+			end
 		end
 	end
 end
 
---- Get current session
----@return table?
-function Brain:getCurrentSession()
-	if not self.currentSessionId then return nil end
-	return self.sessions[self.currentSessionId]
+function Brain.load()
+	Core.Exec.makeDir(DIR)
+	local path = DIR .. "/brain_" .. pid .. ".json"
+	local raw = Core.Exec.isFile(path) and Core.Exec.read(path)
+	if not raw then
+		return false
+	end
+	local ok, data = pcall(Core.HttpService.JSONDecode, Core.HttpService, raw)
+	if not ok or type(data) ~= "table" then
+		return false
+	end
+	data.places = data.places or {}
+	data.cfg = data.cfg or {}
+	-- Merge defaults so newly added settings exist in old saves.
+	local defaults = Core.Brain.cfg
+	for k, v in pairs(defaults) do
+		if data.cfg[k] == nil then
+			data.cfg[k] = v
+		end
+	end
+	data.cfg.keys = data.cfg.keys or {}
+	for k, v in pairs(defaults.keys) do
+		if data.cfg.keys[k] == nil then
+			data.cfg.keys[k] = v
+		end
+	end
+	Core.Brain = data
+	return true
 end
 
---- Get effective parameters
----@return number
-function Brain:getEffectiveParams()
-	return self.effectiveParams or self.config.effectiveParams
-end
-
---- Set effective parameters
----@param value number
-function Brain:setEffectiveParams(value)
-	self.effectiveParams = Utils.clamp(
-		value,
-		self.config.effectiveParamsMin,
-		self.config.effectiveParamsMax
-	)
-end
-
---- Get learning rate
----@return number
-function Brain:getLearningRate()
-	return self.learningRate or self.config.learningRate
-end
-
---- Set learning rate
----@param value number
-function Brain:setLearningRate(value)
-	self.learningRate = Utils.clamp(value, 0.01, 0.5)
+function Brain.save()
+	local T = Core.Tokens
+	local pl = Brain.ensurePlace()
+	pl.updated = os.time()
+	Brain.recalc(pl)
+	-- Low tokens: compact memory, keeping the richest sessions.
+	if T.cur < T.max * 0.2 then
+		table.sort(pl.sess, function(a, b)
+			return #(a.actions or {}) > #(b.actions or {})
+		end)
+		local keep = math.max(3, math.floor(#pl.sess * 0.7))
+		for i = #pl.sess, keep + 1, -1 do
+			table.remove(pl.sess, i)
+		end
+		T.cur = math.min(T.max, T.cur + 50)
+	end
+	capMental(pl)
+	Core.tokensSpend(T.cost.save)
+	local ok, encoded = pcall(Core.HttpService.JSONEncode, Core.HttpService, Core.Brain)
+	if ok then
+		Core.Exec.write(DIR .. "/brain_" .. pid .. ".json", encoded)
+	end
 end
 
 return Brain
