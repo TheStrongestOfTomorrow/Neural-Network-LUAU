@@ -7,6 +7,8 @@ local Core = require(script.Parent.core)
 local Brain = require(script.Parent.brain)
 local Insight = require(script.Parent.insight)
 local Sense = require(script.Parent.sense)
+local Hazard = require(script.Parent.hazard)
+local Route = require(script.Parent.route)
 
 local Observer = { active = false, sess = nil, lastPos = Vector3.zero, acc = 0, wasAir = false }
 
@@ -21,6 +23,8 @@ local TOUCH_COOLDOWN = 1.5 -- seconds before the same part is learned again
 local ENEMY_RANGE = 12 -- studs: how far an enemy counts as 'near' when attacking or hurt
 local FOE_SCAN = 1.0 -- seconds between enemy behavior scans (scanning every frame is slow)
 local STILL = 0.5 -- studs/s: closing or leaving slower than this counts as idle
+local FALL_AIR = 1.0 -- seconds in the air before a landing counts as a fall, not a hazard
+local HAZARD_TOUCH = 2.0 -- seconds: a touch this recent is the suspect for a hurt or death
 local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
 local MAX_TRACK = 8 -- moving parts sampled at once
 local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
@@ -81,7 +85,9 @@ function Observer.stop()
 	Observer.disconnect(Observer.childConn)
 	Observer.disconnect(Observer.toolConn)
 	Observer.disconnect(Observer.charConn)
+	Observer.disconnect(Observer.diedConn)
 	Observer.touchConn, Observer.childConn, Observer.toolConn, Observer.charConn = nil, nil, nil, nil
+	Observer.diedConn = nil
 	local pl = Brain.ensurePlace()
 	if Observer.sess and #Observer.sess.actions > 2 then
 		table.insert(pl.sess, Observer.sess)
@@ -182,9 +188,12 @@ function Observer.bindTouch()
 	Observer.disconnect(Observer.touchConn)
 	Observer.disconnect(Observer.childConn)
 	Observer.touchConn, Observer.childConn = nil, nil
-	local c, hrp = Core.char()
+	local c, hrp, hum = Core.char()
 	if hrp then
 		Observer.touchConn = hrp.Touched:Connect(Observer.onTouch)
+	end
+	if hum and hum.Died then
+		Observer.diedConn = hum.Died:Connect(Observer.onDeath)
 	end
 	if c then
 		Observer.childConn = c.ChildAdded:Connect(function(child)
@@ -230,11 +239,48 @@ function Observer.onAttack(tool)
 end
 
 -- The character's health dropped. Learn how much, and how near the nearest enemy was.
+-- The part that is most likely to have hurt the player: a recent touch, else the floor.
+function Observer.suspectPart()
+	local now = os.clock()
+	if Observer.lastHazardPart and now - Observer.lastHazardAt <= HAZARD_TOUCH then
+		return Observer.lastHazardPart
+	end
+	local _, hrp = Core.char()
+	return Hazard.floorPart(hrp)
+end
+
+-- A landing after a long fall: falls are not hazards.
+function Observer.afterFall()
+	return Observer.lastFall ~= nil and os.clock() - Observer.lastLandAt <= 0.5
+end
+
+-- The player died. A touched part (or the floor) is blamed, unless the death was a fall.
+function Observer.onDeath()
+	if not Observer.sess or Observer.afterFall() then
+		return
+	end
+	local part = Observer.suspectPart()
+	if part then
+		Hazard.recordDeath(Brain.ensurePlace(), Hazard.keyOf(part))
+		Observer.record("hurt", nil, { dmg = 0, near = -1, foe = "", hazard = Core.worldPath(part), died = true })
+	end
+end
+
 function Observer.onHurt(dmg)
 	if not Observer.sess then
 		return
 	end
 	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	-- No enemy near and no fall: the part under the player (or just touched) did it.
+	if not model and not Observer.afterFall() then
+		local _, _, hum = Core.char()
+		if not hum or hum.Health > 0 then
+			local part = Observer.suspectPart()
+			if part then
+				Hazard.recordHurt(Brain.ensurePlace(), Hazard.keyOf(part), dmg)
+			end
+		end
+	end
 	if model and dist then
 		local f = Observer.foeProfile(model.Name)
 		f.range = math.max(f.range, dist)
@@ -364,6 +410,8 @@ function Observer.onTouch(other)
 	if other.ClassName == "Terrain" then
 		return
 	end
+	Observer.lastHazardPart = other
+	Observer.lastHazardAt = os.clock()
 	local p = other.Position
 	if not p then
 		return
@@ -385,6 +433,9 @@ function Observer.onTouch(other)
 	})
 	if entry then
 		watch(entry, false, other)
+		if Observer.pending and Observer.pending.act == entry then
+			Observer.pending.touch = true
+		end
 	end
 end
 
@@ -463,6 +514,9 @@ function Observer.finishEffect()
 	}
 	if p.before.health and now.health and p.before.health ~= now.health then
 		effect.health = now.health - p.before.health
+	end
+	if p.touch and p.part and effect.health == nil then
+		Hazard.recordSafe(Brain.ensurePlace(), Hazard.keyOf(p.part))
 	end
 
 	-- The touched part: gone (picked up), hidden, opened (no longer collides), or moved (door).
@@ -547,6 +601,13 @@ function Observer.tick(dt)
 		local airborne = hum.FloorMaterial == Enum.Material.Air
 		if airborne and not Observer.wasAir then
 			watch(Observer.record("jump", hrp.Position), false)
+			Observer.airSince = os.clock()
+		end
+		if not airborne and Observer.wasAir and Observer.airSince then
+			-- Landed: remember whether that air time was a fall.
+			Observer.lastLandAt = os.clock()
+			Observer.lastFall = (os.clock() - Observer.airSince >= FALL_AIR) or nil
+			Observer.airSince = nil
 		end
 		Observer.wasAir = airborne
 	end

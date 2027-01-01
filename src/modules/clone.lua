@@ -119,17 +119,18 @@ local function pickTarget(hrp, behavior)
 	return best or (hrp.CFrame.LookVector * 20 + hrp.Position)
 end
 
-local function walkTo(slot, pos, jump)
+local function walkTo(slot, pos)
 	local hum = slotHum(slot)
 	if not hum then
 		return
 	end
 	hum.WalkSpeed = SPEED
 	hum:MoveTo(pos)
-	if jump then
-		hum.Jump = true
-	end
 end
+
+local LAUNCH_RANGE = 2.5 -- studs from a launch point where the jump is pressed
+local CHECK_EVERY = 0.25 -- seconds between forward checks while following a path
+local NO_ROUTE_WAIT = 3 -- seconds to wait before planning again after no route
 
 -- Clone one step: choose a target, plan a raycast route (spread over frames),
 -- follow it, and sample the movement into this clone's own session.
@@ -177,6 +178,15 @@ local function stepSlot(slot, dt, planning)
 		slot.lastPos = hrp.Position
 	end
 
+	-- After no route, wait before trying again (the world may look different by then).
+	if slot.wait and slot.wait > 0 then
+		slot.wait -= dt
+		if slot.wait > 0 then
+			return
+		end
+		slot.wait = nil
+	end
+
 	-- Plan when there is no path left.
 	if not slot.path or slot.idx > #slot.path then
 		if not slot.search then
@@ -189,17 +199,18 @@ local function stepSlot(slot, dt, planning)
 			local st = Route.step(slot.search, PLAN_EXPANSIONS)
 			if st == "found" then
 				slot.path = slot.search.path
-				slot.idx = 2
+				slot.idx = 1 -- the start node is kept so a jump from the spot works
 				slot.search = nil
 				slot.fails = 0
 			elseif st == "failed" then
+				-- No safe route: do not walk at the target (it may cross a known killer).
+				-- Wait, then plan again with what has been learned since.
 				slot.fails += 1
 				slot.search = nil
-				-- No raycast route: walk straight at the target instead of standing still.
-				slot.path = { { pos = slot.target, jump = false } }
-				slot.idx = 1
+				slot.path = nil
+				slot.wait = NO_ROUTE_WAIT
 				if behavior == "reach" and slot.fails == 3 then
-					Core.toast("⚠️ A clone cannot find a route to the goal yet. It keeps trying.")
+					Core.toast("⚠️ No safe route to the goal yet. The clone waits and tries again.")
 				end
 			end
 		end
@@ -207,7 +218,26 @@ local function stepSlot(slot, dt, planning)
 
 	local wp = slot.path and slot.path[slot.idx]
 	if wp then
-		walkTo(slot, wp.pos, wp.jump and hrp.Position.Y < wp.pos.Y - 1)
+		-- Launch point: press jump here, so the gap or ledge is cleared.
+		if wp.launch and Route.flat(hrp.Position, wp.pos) <= LAUNCH_RANGE then
+			local hum = slotHum(slot)
+			if hum and hum.FloorMaterial ~= Enum.Material.Air then
+				hum.Jump = true
+			end
+		end
+		-- Forward check: a wall or a newly learned killer on a flat segment means replan.
+		slot.checkAcc = (slot.checkAcc or 0) + dt
+		if slot.checkAcc >= CHECK_EVERY and not wp.launch and slot.env and math.abs(wp.pos.Y - hrp.Position.Y) <= Route.STEP then
+			slot.checkAcc = 0
+			if not slot.env.clear(hrp.Position, wp.pos) or not Route.floorAlong(slot.env, hrp.Position, wp.pos) then
+				slot.path = nil
+				slot.search = nil
+				wp = nil
+			end
+		end
+	end
+	if wp then
+		walkTo(slot, wp.pos)
 		if Route.flat(hrp.Position, wp.pos) < Route.REACH then
 			slot.idx += 1
 		end

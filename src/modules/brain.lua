@@ -118,6 +118,8 @@ local function newData()
 		mental = {},
 		macros = {},
 		known = {},
+		route = {},
+		hazards = {},
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
 		tune = copyTune(),
@@ -139,6 +141,7 @@ local function normalize(d)
 	d.platforms = d.platforms or {}
 	d.foes = d.foes or {}
 	d.route = d.route or {} -- { start = {x,y,z}, goal = {x,y,z} } set by the route marker
+	d.hazards = d.hazards or {} -- [part path] = { hurt, dead, safe, lastDmg }: what hurt the player
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0

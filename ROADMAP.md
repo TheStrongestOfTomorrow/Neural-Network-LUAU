@@ -64,6 +64,13 @@ Update it when a phase finishes.
 - ✅ Curious clone count: typed 1 to 8, capped by device tier (8 high, 4 mid, 2 low, 1 lowest).
 - ✅ Per-clone behavior: Explore (unvisited and well-spaced map cells), Reach goal (raycast route to the marked goal, stops on arrival), Cautious (only ground walked at least twice).
 - 🟡 Route, clone count, and behaviors verified by runtime tests only. The test stubs teleport characters for logic checks, so real walking, jumps, and moving platforms are not yet proven in a live game.
+- ✅ Learn hazards (kill bricks and similar): a hurt or death with no enemy near, on a touched part or the floor under the player, is recorded per part and per place. Falls are not counted. A part walked on without damage counts as safe once it has hurt before.
+- ✅ Planner avoids known killers: they are not standable, so the route goes round, or jumps over a one-cell killer. No safe route means the clone waits and tries again later, instead of walking in.
+- ✅ Tight gaps: a walk must have floor all the way (checked every 1.5 studs), so a 2-stud gap is jumped, not walked into.
+- ✅ Launch jumps: a clone presses jump at the launch point, before a gap or ledge (it used to jump only when already below the next waypoint, so flat gaps were never jumped).
+- ✅ Forward checks: a clone re-plans when a wall or a newly learned killer appears on its next flat segment.
+- 🟡 Hazards, gaps, and launch jumps verified by runtime tests only (fake world with floors and holes). Not yet run in a live game: real jump height, landing, and kill bricks with unusual shapes are unproven.
+- ⬜ Vision rays still feed no decision directly (`Vision.hits` is written and not read). Explore targets do not yet skip cells on known killers; the planner goes round them, then waits if there is no route.
 - ⬜ Learn timers (parts that change on a schedule without being touched).
 - ⬜ Enemy avoidance from the learned profile (step back instead of only swinging).
 

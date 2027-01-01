@@ -68,7 +68,15 @@ The Home tab shows your total recorded time and this level. If confidence is sti
 - **Pathfinding uses raycasts:** a clone checks the floor under each grid cell, walls between cells, and whether a jump clears a one-cell gap or a ledge. It plans a few steps per frame, shared by all clones, so it does not freeze the game. If no route is found, the clone tries to walk straight at its target and keeps trying.
 - Clones spawn at the marked start, spread a little apart. Low confidence no longer blocks exploring: clones wander the known map and learn from it.
 
-Known limits: the planner cannot see moving platforms, kill bricks, locked doors, or timed obstacles. Those are still open in the roadmap.
+## Hazards and tight gaps
+
+- **Kill bricks and hurting parts are learned, not guessed.** If health drops while the player is on or just touched a part, with no enemy near, the part is recorded as a hazard. A death on such a part counts for more. Falls after a long drop are not counted.
+- **A known killer is not walked on.** The clone routes round it, or jumps over it if it is one cell wide. If there is no safe route at all, the clone waits and tries again later instead of walking in.
+- **A part is only called safe after it has hurt and the player walked over it several times unharmed.** Until then the clone treats a known killer as unsafe.
+- **Tight gaps are checked along the whole walk,** so a 2-stud gap is jumped, not walked into.
+- **Jumps are pressed at the launch point,** just before a gap or ledge.
+
+Known limits: the planner cannot see moving platforms, timed obstacles, locked doors, or doors that open. Vision rays do not yet change decisions directly. Those are still open in the roadmap.
 
 ## Speed and lag
 

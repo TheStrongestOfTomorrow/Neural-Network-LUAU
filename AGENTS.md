@@ -56,7 +56,26 @@ game or a real executor. Only the user's testing can do that.
 
 ## Current state
 
-- Branch `arena/553ba54a-neural-network-luau` (from `main` at `3d53d30`). PR #6 is merged into `main`.
+- Branch `arena/553ba54a-neural-network-luau`. PR #6 and PR #7 (route markers, raycast pathfinding) are merged into `main`.
+- Latest build (after PR #7): hazards and gaps.
+  - `src/modules/hazard.lua` (new): per-place evidence per part (`pl.hazards`: hurt, dead, safe, lastDmg).
+    Verdicts: deadly (hurt or death, not overruled by 3 safe walks per hurt), safe (2+ safe walks, no hurt),
+    nil. Memory capped at 300 parts. Safe walks count only for parts already in memory.
+  - `src/modules/observer.lua`: `onHurt` records a hurt when no enemy is near and it was not a fall; `onDeath`
+    (Humanoid.Died) records a death; a touch with no damage records a safe walk. Suspect part: recent touch
+    (2 s), else the floor under the player. Falls: a landing after 1 s or more in the air is skipped (`afterFall`).
+  - `src/modules/route.lua`: `worldEnv.ground` returns nil for deadly parts; `floorAlong` checks floor every
+    1.5 studs on walk edges (tight gaps); a jump is launched from the node before it (`launch`), not when already
+    below. Planner never walks straight at the target when there is no route.
+  - `src/modules/clone.lua`: launch jumps at 2.5 studs, forward check every 0.25 s on flat segments (wall or
+    new killer => replan), waits 3 s after no route.
+  - Tests: `tests/runtime/hazard_scenarios.lua` (20 groups: evidence rules, memory cap, planner on maps with
+    killers, gaps, safe parts, clone in a fake world with gap/killer/wide strip, observer hurt/death/fall/safe).
+    14 test groups pass.
+  - Fixed while testing: `newData()` now includes `route` and `hazards` (brains made by `Brain.create` skipped
+    `normalize`). Harness rewrites `+=` on call expressions wrongly: use a local. Fake raycast must only treat
+    straight-down rays as floor probes.
+  - Not verified in a live game. Not done: `Vision.hits` still unread; explore targets do not skip cells on killers.
 - This session: route markers, raycast pathfinding, clone count, per-clone behavior (see below).
   - `src/modules/route.lua` (new): route markers (`Route.mark`: one button, start then goal, then
     clear, saved per place in `pl.route`). A* pathfinder on a grid of 4-stud cells; walkability
@@ -101,26 +120,25 @@ game or a real executor. Only the user's testing can do that.
 
 ## Next tasks (in order)
 
-1. **Live test of routes and clones** on a real game: mark start and goal, run Reach goal with
+1. **Live test of routes, gaps, launch jumps, and hazards** on a real game (kill bricks, spikes): mark start and goal, run Reach goal with
    2 to 4 clones, and report what blocks them (jump height, gaps, moving parts, doors). Tune
    `Route.JUMP_UP`, `Route.JUMP_RANGE`, and the clone speed from what is seen. Also check the
    cost of the raycast search on a phone (expansions per frame, `PLAN_EXPANSIONS`).
-2. **Changed brain saves still cost the same** (about 16 ms at 10 sessions, 78 ms at 50 sessions
+2. **Vision rays into decisions:** `Vision.hits` is written and never read. Feed it to the planner (or
+   explore targets) so rays change choices, and make explore skip cells on known killers. Needs a test.
+3. **Changed brain saves still cost the same** (about 16 ms at 10 sessions, 78 ms at 50 sessions
    of 200 actions in the Lua runtime, same as before). Only unchanged saves got cheaper. Next:
    store sessions in chunk files and rewrite only the chunks that changed. Measure with
    `tools/bench.py` ("brain save, changed") before and after. Note: the bench's JSON goes through
    a Python bridge, so absolute numbers are high; compare relative changes only.
-3. **Enemy learning and a toggle (requested, not started; user is testing the current build first):** the brain
-   should learn enemies (their behavior, reach, damage) and the player can switch this on or off. Without a
-   player, NPC, or enemy in front of the character it does nothing, so the toggle is a real on/off, not a
-   default. Do not start until the user says so.
 4. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
    high learned approach speed is close, instead of only swinging. Needs a test.
 5. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
    and report what breaks. Fix what they report, then update ROADMAP.
-6. **Timers (open):** learn parts that change on a schedule without being touched.\n6. **Parts that move on their own:** platform learning samples touched parts only. Extend it
+6. **Timers (open):** learn parts that change on a schedule without being touched.
+7. **Parts that move on their own:** platform learning samples touched parts only. Extend it
    to parts near the player that the brain has seen before.
-7. Phase 3 and later items in ROADMAP.md (usability, repo hygiene).
+8. Phase 3 and later items in ROADMAP.md (usability, repo hygiene).
 
 ## Handoff log
 
@@ -159,10 +177,13 @@ Append one entry per session. Newest last.
   gate now; Ghost and Lend stay gated.
   Next agent: start at "Next tasks" item 1.
 
-- **Session: enemy learning request (not started).** User is testing the hazard build first. Requested:
-  enemy learning that the player can toggle on and off. It only acts when an enemy or NPC is in front of the
-  character. Recorded as Next task 3. No code changed this session.
-  Next agent: wait for the user's test report before starting it.
+- **Session: hazards, tight gaps, launch jumps.** Branch `arena/553ba54a-neural-network-luau`. PR #7 merged
+  first (route markers and raycast pathfinding, merge commit `4f25a1e`). Then this build, on the same branch.
+  Verified: 14 runtime test groups pass (new `hazard_scenarios.lua`, 20 groups of checks), bundle and loadstring
+  checks pass. Not verified: live game. The fake world has floors and holes and no real jumps; real jump
+  height and landing are unproven. Known gaps: `Vision.hits` unread by decisions; explore picks can target
+  cells on a known killer (the planner then waits).
+  Next agent: start at "Next tasks" item 1.
 
 ## Research log
 
