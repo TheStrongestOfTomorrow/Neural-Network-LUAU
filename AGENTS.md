@@ -57,6 +57,13 @@ game or a real executor. Only the user's testing can do that.
 ## Current state
 
 - Branch `arena/3260e0b1-neural-network-luau`, PR #6 open against `main` (not merged).
+- Latest batch (this session): brain save skips unchanged brains (`Brain.touch`, `Brain.rev`,
+  forced writes on switch/unload/"Save now", 5-minute safety save); per-session summary cache;
+  training level and warnings (`Brain.training`: short under 2 min, learning under 10 min,
+  trained after); replay rotates through sessions on loop; loop restart clears cooldown times
+  (bug fix, tested); replay speed 1x/2x/4x; Thinking switch (token budget and goal choices off);
+  raycasts as a typed setting (1-20, capped per perf tier); clone explores when confidence is
+  low (Ghost and Lend still gated); scanner tracks prompts by events; label updates only on change.
 - Implemented and covered by runtime tests: GUI press learning and replay by path; key
   learning (lend-only replay); every action's effect (stats, health, GUI, remotes,
   movement, part state); touch learning (pickups, doors) with walk-to replay;
@@ -71,9 +78,11 @@ game or a real executor. Only the user's testing can do that.
 
 ## Next tasks (in order)
 
-1. **Brain save is the slowest measured path** (about 55 ms for 50 sessions of 200 actions
-   in the Lua runtime). Options: save only changed sessions, or store sessions in chunk files
-   and rewrite only the changed chunk. Measure with `tools/bench.py` before and after.
+1. **Changed brain saves still cost the same** (about 16 ms at 10 sessions, 78 ms at 50 sessions
+   of 200 actions in the Lua runtime, same as before). Only unchanged saves got cheaper. Next:
+   store sessions in chunk files and rewrite only the chunks that changed. Measure with
+   `tools/bench.py` ("brain save, changed") before and after. Note: the bench's JSON goes through
+   a Python bridge, so absolute numbers are high; compare relative changes only.
 2. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
    high learned approach speed is close, instead of only swinging. Needs a test.
 3. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
@@ -86,12 +95,24 @@ game or a real executor. Only the user's testing can do that.
 
 Append one entry per session. Newest last.
 
+
 - **Session: world, combat, platforms, cooldowns, enemy behavior, benchmarks.**
   Branch `arena/3260e0b1-neural-network-luau`, PR #6. Work: see "Current state".
   Verified: runtime tests (brain lifecycle, tuning, GUI, world touches, combat,
   platforms/cooldowns/enemy behavior, legacy import) pass;
   `tools/bench.py` runs. Not verified: live game, real executor, the enemy-avoidance idea
   (not built yet). Known limitation: the benchmark numbers are from the Lua runtime here.
+- **Session: handoff check (same branch).** Pushed `0267ea8` to PR #6. CI "Build AdaptAI" passed
+  on that commit. Tooling note: `gh pr edit` fails with a GraphQL error about deprecated Projects
+  (classic); update PR title and body with `gh api -X PATCH repos/<owner>/<repo>/pulls/<n>` instead.
+  Next agent: start at "Next tasks" item 1.
+- **Session: training, thinking, speed, raycasts, lag.** Branch and PR #6 as above.
+  Verified: 12 runtime test groups pass (new: `training_scenarios.lua`, 50+ checks), bundle
+  check and loadstring check pass. Stubs gained: `Clone`, `CFrame` arithmetic, `FocusLost`,
+  `DescendantAdded/Removing` firing through `__fireDescendant`. Not verified: live game, real
+  executor, the text box on a phone. Known limit: the training warning thresholds (2 and 10 min)
+  are judgment calls, not measured against real play.
+  Next agent: start at "Next tasks" item 1.
 
 ## Research log
 
@@ -104,7 +125,3 @@ Append one entry per session. Newest last.
   gives the velocity at a point. Platform speed here comes from position samples over time, so it
   does not depend on those fields. Source:
   https://create.roblox.com/docs/reference/engine/classes/BasePart
-- **Session: handoff check (same branch).** Pushed `0267ea8` to PR #6. CI "Build AdaptAI" passed
-  on that commit. Tooling note: `gh pr edit` fails with a GraphQL error about deprecated Projects
-  (classic); update PR title and body with `gh api -X PATCH repos/<owner>/<repo>/pulls/<n>` instead.
-  Next agent: start at "Next tasks" item 1.

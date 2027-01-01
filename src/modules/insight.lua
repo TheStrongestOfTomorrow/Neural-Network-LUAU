@@ -77,6 +77,12 @@ function Insight.inferGoal()
 end
 
 function Insight.tick()
+	if not Core.thinking() then
+		-- Thinking off: no urgency and no goal choice. The goal stays "explore".
+		Insight.urgency = 0
+		Insight.goal = "explore"
+		return
+	end
 	Insight.updateUrgency()
 	Insight.inferGoal()
 end

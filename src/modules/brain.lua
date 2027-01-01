@@ -245,6 +245,15 @@ function Brain.loadSettings()
 	if type(s.tokens) == "number" then
 		Core.Settings.tokens = math.clamp(s.tokens, 100, 2000)
 	end
+	if type(s.thinking) == "boolean" then
+		Core.Settings.thinking = s.thinking
+	end
+	if type(s.speed) == "number" then
+		Core.Settings.speed = math.clamp(s.speed, 1, 4)
+	end
+	if type(s.rays) == "number" then
+		Core.Settings.rays = math.clamp(math.floor(s.rays), 1, Core.RAYS_MAX)
+	end
 	if type(s.keys) == "table" then
 		for k in pairs(Core.Settings.keys) do
 			if type(s.keys[k]) == "string" then
@@ -413,7 +422,7 @@ function Brain.activate(id)
 		return false, "brain file is missing or damaged"
 	end
 	if Brain.isActive() then
-		Brain.save()
+		Brain.save(true)
 	end
 	Core.Brain = {
 		active = true,
@@ -426,13 +435,15 @@ function Brain.activate(id)
 		-- Totals are derived from the sessions, so never trust stored counters.
 		data = derived(raw.data),
 	}
+	Brain.clearSummaries()
+	Brain.touch()
 	return true
 end
 
 -- Save and deactivate. Nothing is learned until another brain is loaded.
 function Brain.unload()
 	if Brain.isActive() then
-		Brain.save()
+		Brain.save(true)
 	end
 	Core.Brain = blankActive()
 end
@@ -456,22 +467,53 @@ function Brain.ensurePlace()
 	return Core.Brain.data
 end
 
+-- Per-session summary, cached outside the saved data (weak keys, never written
+-- to JSON). A session only grows by appending, so its action count is a valid key.
+local sumCache = setmetatable({}, { __mode = "k" })
+
+local function summarize(s)
+	local acts = s.actions or {}
+	local n = #acts
+	local c = sumCache[s]
+	if c and c.n == n then
+		return c
+	end
+	c = { n = n, move = 0, ui = 0, known = {}, secs = 0 }
+	for _, a in ipairs(acts) do
+		local t = a.type
+		c.known[t] = true
+		if t == "move" or t == "crowd_move" or t == "curious_move" then
+			c.move += 1
+		elseif t == "ui_click" then
+			c.ui += 1
+		end
+	end
+	if n > 0 then
+		c.secs = acts[n].t or 0
+	end
+	sumCache[s] = c
+	return c
+end
+
+-- Forget cached summaries (after sessions are rewritten, e.g. by fine-tune).
+function Brain.clearSummaries()
+	sumCache = setmetatable({}, { __mode = "k" })
+end
+
 -- Confidence and known action types, recomputed from recorded sessions.
--- Confidence gates Clone and Ghost, so it must reflect real data.
+-- Confidence gates Clone and Ghost, so it must reflect real data. Cheap when
+-- nothing changed: each session's summary is reused.
 function Brain.recalc(pl)
 	pl = pl or Brain.ensurePlace()
 	local moveN, uiN, totalN = 0, 0, 0
 	local known = {}
 	for _, s in ipairs(pl.sess) do
-		for _, a in ipairs(s.actions or {}) do
-			totalN += 1
-			local t = a.type
+		local c = summarize(s)
+		totalN += c.n
+		moveN += c.move
+		uiN += c.ui
+		for t in pairs(c.known) do
 			known[t] = true
-			if t == "move" or t == "crowd_move" or t == "curious_move" then
-				moveN += 1
-			elseif t == "ui_click" then
-				uiN += 1
-			end
 		end
 	end
 	pl.known = known
@@ -484,9 +526,50 @@ function Brain.recalc(pl)
 	return pl.conf.seq
 end
 
+-- Training so far: total recorded seconds and session count, with a plain-words level.
+-- The AI copies what it recorded, so a short or single-session brain is worth a warning.
+local TRAIN_SHORT = 120 -- 2 minutes: the first useful result
+local TRAIN_GOOD = 600 -- 10 minutes: much better than a short session
+
+function Brain.training(pl)
+	pl = pl or Brain.ensurePlace()
+	local secs, nonEmpty = 0, 0
+	for _, s in ipairs(pl.sess) do
+		local c = summarize(s)
+		secs += c.secs
+		if c.n > 0 then
+			nonEmpty += 1
+		end
+	end
+	local level, msg
+	if nonEmpty == 0 then
+		level, msg = "none", "Nothing recorded yet. Press Observe and play."
+	elseif secs < TRAIN_SHORT then
+		level = "short"
+		msg = "Just started. The AI copies what it saw. 2 minutes gives a first result; 10 minutes is much better."
+	elseif secs < TRAIN_GOOD then
+		level = "learning"
+		msg = "Learning. The AI gets better the longer you train. 10 minutes is a solid base."
+	else
+		level = "trained"
+		msg = "Well trained. Keep recording for more variety."
+	end
+	if nonEmpty == 1 and level ~= "none" then
+		msg = msg .. " Only one session so far, so the AI repeats it."
+	end
+	return { secs = secs, sessions = nonEmpty, level = level, msg = msg }
+end
+
+-- Mark the brain as changed, so the next save writes it.
+Brain.rev = 0
+function Brain.touch()
+	Brain.rev += 1
+end
+
 -- Mental map: where the player has been (spatially hashed).
 function Brain.mark(pos, tag)
 	local pl = Brain.ensurePlace()
+	Brain.touch()
 	local k = Perf.spatialHash(pos)
 	local m = pl.mental[k]
 	if not m then
@@ -520,11 +603,35 @@ local function capMental(pl)
 	end
 end
 
--- Save the active brain. Does nothing when no brain is loaded.
-function Brain.save()
+Brain.SAVE_EVERY = 300 -- seconds: a full write even when nothing was marked changed
+local savedRev, savedAt, savedTune = -1, -1000, ""
+
+-- Tuning is a few values, so it is compared directly instead of relying on touch.
+local function tuneKey(t)
+	local keys = {}
+	for k in pairs(TUNE_DEFAULTS) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys)
+	local parts = {}
+	for _, k in ipairs(keys) do
+		parts[#parts + 1] = tostring(t and t[k])
+	end
+	return table.concat(parts, "|")
+end
+Brain.writes = 0 -- how many brain files were written this session (for tests and tuning)
+
+-- Save the active brain. Does nothing when no brain is loaded. Skips the write
+-- when nothing changed since the last save (see Brain.touch).
+function Brain.save(force)
 	local B = Core.Brain
 	if not B.active then
 		return false
+	end
+	local now = os.clock()
+	local tk = tuneKey(B.data.tune)
+	if not force and Brain.rev == savedRev and tk == savedTune and now - savedAt < Brain.SAVE_EVERY then
+		return true
 	end
 	local T = Core.Tokens
 	local pl = B.data
@@ -548,6 +655,8 @@ function Brain.save()
 	writeBrain(B)
 	upsertMeta(B)
 	saveIndex()
+	savedRev, savedAt, savedTune = Brain.rev, now, tk
+	Brain.writes += 1
 	return true
 end
 
@@ -570,6 +679,7 @@ function Brain.setTune(key, value)
 		return false
 	end
 	Core.Brain.data.tune[key] = value
+	Brain.touch()
 	return Brain.save()
 end
 
@@ -620,7 +730,9 @@ function Brain.finetune()
 		Optimize.compactMental(pl, 32)
 	end
 	capMental(pl)
-	Brain.save() -- recalculates every derived number
+	Brain.clearSummaries()
+	Brain.touch()
+	Brain.save(true) -- recalculates every derived number
 
 	return {
 		removedSessions = sessBefore - #pl.sess,

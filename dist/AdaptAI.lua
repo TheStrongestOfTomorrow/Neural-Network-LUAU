@@ -262,6 +262,15 @@ function Brain.loadSettings()
 	if type(s.tokens) == "number" then
 		Core.Settings.tokens = math.clamp(s.tokens, 100, 2000)
 	end
+	if type(s.thinking) == "boolean" then
+		Core.Settings.thinking = s.thinking
+	end
+	if type(s.speed) == "number" then
+		Core.Settings.speed = math.clamp(s.speed, 1, 4)
+	end
+	if type(s.rays) == "number" then
+		Core.Settings.rays = math.clamp(math.floor(s.rays), 1, Core.RAYS_MAX)
+	end
 	if type(s.keys) == "table" then
 		for k in pairs(Core.Settings.keys) do
 			if type(s.keys[k]) == "string" then
@@ -430,7 +439,7 @@ function Brain.activate(id)
 		return false, "brain file is missing or damaged"
 	end
 	if Brain.isActive() then
-		Brain.save()
+		Brain.save(true)
 	end
 	Core.Brain = {
 		active = true,
@@ -443,13 +452,15 @@ function Brain.activate(id)
 		-- Totals are derived from the sessions, so never trust stored counters.
 		data = derived(raw.data),
 	}
+	Brain.clearSummaries()
+	Brain.touch()
 	return true
 end
 
 -- Save and deactivate. Nothing is learned until another brain is loaded.
 function Brain.unload()
 	if Brain.isActive() then
-		Brain.save()
+		Brain.save(true)
 	end
 	Core.Brain = blankActive()
 end
@@ -473,22 +484,53 @@ function Brain.ensurePlace()
 	return Core.Brain.data
 end
 
+-- Per-session summary, cached outside the saved data (weak keys, never written
+-- to JSON). A session only grows by appending, so its action count is a valid key.
+local sumCache = setmetatable({}, { __mode = "k" })
+
+local function summarize(s)
+	local acts = s.actions or {}
+	local n = #acts
+	local c = sumCache[s]
+	if c and c.n == n then
+		return c
+	end
+	c = { n = n, move = 0, ui = 0, known = {}, secs = 0 }
+	for _, a in ipairs(acts) do
+		local t = a.type
+		c.known[t] = true
+		if t == "move" or t == "crowd_move" or t == "curious_move" then
+			c.move += 1
+		elseif t == "ui_click" then
+			c.ui += 1
+		end
+	end
+	if n > 0 then
+		c.secs = acts[n].t or 0
+	end
+	sumCache[s] = c
+	return c
+end
+
+-- Forget cached summaries (after sessions are rewritten, e.g. by fine-tune).
+function Brain.clearSummaries()
+	sumCache = setmetatable({}, { __mode = "k" })
+end
+
 -- Confidence and known action types, recomputed from recorded sessions.
--- Confidence gates Clone and Ghost, so it must reflect real data.
+-- Confidence gates Clone and Ghost, so it must reflect real data. Cheap when
+-- nothing changed: each session's summary is reused.
 function Brain.recalc(pl)
 	pl = pl or Brain.ensurePlace()
 	local moveN, uiN, totalN = 0, 0, 0
 	local known = {}
 	for _, s in ipairs(pl.sess) do
-		for _, a in ipairs(s.actions or {}) do
-			totalN += 1
-			local t = a.type
+		local c = summarize(s)
+		totalN += c.n
+		moveN += c.move
+		uiN += c.ui
+		for t in pairs(c.known) do
 			known[t] = true
-			if t == "move" or t == "crowd_move" or t == "curious_move" then
-				moveN += 1
-			elseif t == "ui_click" then
-				uiN += 1
-			end
 		end
 	end
 	pl.known = known
@@ -501,9 +543,50 @@ function Brain.recalc(pl)
 	return pl.conf.seq
 end
 
+-- Training so far: total recorded seconds and session count, with a plain-words level.
+-- The AI copies what it recorded, so a short or single-session brain is worth a warning.
+local TRAIN_SHORT = 120 -- 2 minutes: the first useful result
+local TRAIN_GOOD = 600 -- 10 minutes: much better than a short session
+
+function Brain.training(pl)
+	pl = pl or Brain.ensurePlace()
+	local secs, nonEmpty = 0, 0
+	for _, s in ipairs(pl.sess) do
+		local c = summarize(s)
+		secs += c.secs
+		if c.n > 0 then
+			nonEmpty += 1
+		end
+	end
+	local level, msg
+	if nonEmpty == 0 then
+		level, msg = "none", "Nothing recorded yet. Press Observe and play."
+	elseif secs < TRAIN_SHORT then
+		level = "short"
+		msg = "Just started. The AI copies what it saw. 2 minutes gives a first result; 10 minutes is much better."
+	elseif secs < TRAIN_GOOD then
+		level = "learning"
+		msg = "Learning. The AI gets better the longer you train. 10 minutes is a solid base."
+	else
+		level = "trained"
+		msg = "Well trained. Keep recording for more variety."
+	end
+	if nonEmpty == 1 and level ~= "none" then
+		msg = msg .. " Only one session so far, so the AI repeats it."
+	end
+	return { secs = secs, sessions = nonEmpty, level = level, msg = msg }
+end
+
+-- Mark the brain as changed, so the next save writes it.
+Brain.rev = 0
+function Brain.touch()
+	Brain.rev += 1
+end
+
 -- Mental map: where the player has been (spatially hashed).
 function Brain.mark(pos, tag)
 	local pl = Brain.ensurePlace()
+	Brain.touch()
 	local k = Perf.spatialHash(pos)
 	local m = pl.mental[k]
 	if not m then
@@ -537,11 +620,35 @@ local function capMental(pl)
 	end
 end
 
--- Save the active brain. Does nothing when no brain is loaded.
-function Brain.save()
+Brain.SAVE_EVERY = 300 -- seconds: a full write even when nothing was marked changed
+local savedRev, savedAt, savedTune = -1, -1000, ""
+
+-- Tuning is a few values, so it is compared directly instead of relying on touch.
+local function tuneKey(t)
+	local keys = {}
+	for k in pairs(TUNE_DEFAULTS) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys)
+	local parts = {}
+	for _, k in ipairs(keys) do
+		parts[#parts + 1] = tostring(t and t[k])
+	end
+	return table.concat(parts, "|")
+end
+Brain.writes = 0 -- how many brain files were written this session (for tests and tuning)
+
+-- Save the active brain. Does nothing when no brain is loaded. Skips the write
+-- when nothing changed since the last save (see Brain.touch).
+function Brain.save(force)
 	local B = Core.Brain
 	if not B.active then
 		return false
+	end
+	local now = os.clock()
+	local tk = tuneKey(B.data.tune)
+	if not force and Brain.rev == savedRev and tk == savedTune and now - savedAt < Brain.SAVE_EVERY then
+		return true
 	end
 	local T = Core.Tokens
 	local pl = B.data
@@ -565,6 +672,8 @@ function Brain.save()
 	writeBrain(B)
 	upsertMeta(B)
 	saveIndex()
+	savedRev, savedAt, savedTune = Brain.rev, now, tk
+	Brain.writes += 1
 	return true
 end
 
@@ -587,6 +696,7 @@ function Brain.setTune(key, value)
 		return false
 	end
 	Core.Brain.data.tune[key] = value
+	Brain.touch()
 	return Brain.save()
 end
 
@@ -637,7 +747,9 @@ function Brain.finetune()
 		Optimize.compactMental(pl, 32)
 	end
 	capMental(pl)
-	Brain.save() -- recalculates every derived number
+	Brain.clearSummaries()
+	Brain.touch()
+	Brain.save(true) -- recalculates every derived number
 
 	return {
 		removedSessions = sessBefore - #pl.sess,
@@ -716,6 +828,7 @@ local function crowdTick(dt)
 							data = { x = pos.X, y = pos.Y, z = pos.Z },
 						}
 						Brain.mark(pos, "crowd_visited")
+						Brain.touch()
 						C.afk = 0
 					end
 				end
@@ -840,9 +953,15 @@ function C.start()
 		Core.toast("⚠️ Observe first!")
 		return false
 	end
-	if not Brain.gate(pl) then
-		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Observe more.", math.floor(pl.conf.seq), pl.tune.minConf))
-		return false
+	-- Low confidence does not block exploring: the clone wanders the known map and
+	-- learns, instead of copying a recording the brain is not yet sure of.
+	local exploring = not Brain.gate(pl)
+	if exploring then
+		Core.toast(string.format(
+			"🫥 Confidence %d%% is below %d%%: exploring on its own. Train longer for better copies.",
+			math.floor(pl.conf.seq),
+			pl.tune.minConf
+		))
 	end
 	Core.destroy(C.model)
 	C.model = Core.makeGhost("AdaptivityAI_Clone")
@@ -852,6 +971,7 @@ function C.start()
 	end
 	C.active = true
 	C.curious = true
+	C.exploring = exploring
 	C.sess = Core.newSession("curious")
 	C.stepIdx = 1
 	C.stuck = 0
@@ -945,7 +1065,7 @@ local function handle(text)
 		AI.paused = not AI.paused
 		Core.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
 	elseif cmd == "save" then
-		if Brain.save() then
+		if Brain.save(true) then
 			Core.toast("💾 Saved " .. Core.Brain.name)
 		else
 			Core.toast("⚠️ Load a brain first (Brains tab)")
@@ -1093,6 +1213,12 @@ Core.WM = {}
 Core.Settings = {
 	theme = "light",
 	tokens = 500,
+	-- Thinking: the token budget and goal decisions. Off = no budget, no goal choice.
+	thinking = true,
+	-- Replay speed multiplier (1, 2 or 4). Scales how fast a replay plays back.
+	speed = 1,
+	-- Raycasts used for vision. Clamped to Core.RAYS_MAX and to the perf tier cap.
+	rays = 5,
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
 }
 
@@ -1119,8 +1245,19 @@ function Core.tokensRegen(dt)
 	T.cur = math.min(T.max, T.cur + T.rate * dt)
 end
 
+-- Hard limits for user settings (also the typed-input limits in the UI).
+Core.RAYS_MAX = 20
+Core.SPEEDS = { 1, 2, 4 }
+
+function Core.thinking()
+	return Core.Settings.thinking ~= false
+end
+
 function Core.tokensSpend(n)
 	local T = Core.Tokens
+	if not Core.thinking() then
+		return true -- thinking off: recording is not budgeted
+	end
 	if T.cur < n then
 		return false
 	end
@@ -1654,10 +1791,14 @@ function G.start(mode)
 		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Train more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
-	local sess, expert = Optimize.selectSession(pl, Insight.goal)
+	local sess, expert = Optimize.selectSession(pl, Insight.goal, not Core.thinking())
 	if not sess or #sess.actions == 0 then
 		Core.toast(expert and ("⚠️ No " .. expert .. " actions learned yet") or "⚠️ Train AI first")
 		return false
+	end
+	local tr = Brain.training(pl)
+	if tr.level == "short" or tr.level == "none" or tr.sessions == 1 then
+		Core.toast("⚠️ " .. tr.msg .. " Clone (curious) explores on its own meanwhile.")
 	end
 	local _, _, hum = Core.char()
 	if mode == "lend" then
@@ -1673,7 +1814,24 @@ function G.start(mode)
 			return false
 		end
 	end
-	G.replay = { sess = sess, idx = 1, clock = 0, last = {} }
+	-- Without an expert gate, a looping replay rotates through the other sessions.
+	local pool = (not expert) and Optimize.rotation(pl) or nil
+	local pi = 1
+	for i, s2 in ipairs(pool or {}) do
+		if s2 == sess then
+			pi = i
+		end
+	end
+	G.replay = {
+		sess = sess,
+		idx = 1,
+		clock = 0,
+		last = {},
+		pool = pool,
+		pi = pi,
+		method = pl.tune.method,
+		tune = pl.tune,
+	}
 	AI.mode = mode
 	Core.toast(mode == "ghost" and "👻 Ghost replay ON" or "🤖 Lend ON (F to reclaim)")
 	return true
@@ -1721,7 +1879,7 @@ function G.tick(dt)
 		G.stop("⚠️ Empty replay")
 		return
 	end
-	R.clock += dt
+	R.clock += dt * math.clamp(Core.Settings.speed or 1, 1, 4)
 	while R.idx <= n and acts[R.idx].t <= R.clock do
 		local a = acts[R.idx]
 		local key = cooldownKey(a)
@@ -1739,6 +1897,11 @@ function G.tick(dt)
 		if G.loop then
 			R.idx = 1
 			R.clock = 0
+			R.last = {} -- cooldown times belong to the previous loop's clock
+			if R.pool and #R.pool > 1 then
+				R.pi = R.pi % #R.pool + 1
+				R.sess = Optimize.prepare(R.pool[R.pi], R.method, R.tune)
+			end
 		else
 			G.stop("✅ Replay finished")
 		end
@@ -1828,6 +1991,12 @@ function Insight.inferGoal()
 end
 
 function Insight.tick()
+	if not Core.thinking() then
+		-- Thinking off: no urgency and no goal choice. The goal stays "explore".
+		Insight.urgency = 0
+		Insight.goal = "explore"
+		return
+	end
 	Insight.updateUrgency()
 	Insight.inferGoal()
 end
@@ -1976,6 +2145,7 @@ function Observer.record(act, pos, data)
 	if not d and pos then
 		d = { x = pos.X, y = pos.Y, z = pos.Z }
 	end
+	Brain.touch()
 	local entry = { type = act, t = os.clock() - s.start, data = d }
 	s.actions[#s.actions + 1] = entry
 	if act == "move" and pos then
@@ -2102,6 +2272,7 @@ function Observer.onHurt(dmg)
 	if model and dist then
 		local f = Observer.foeProfile(model.Name)
 		f.range = math.max(f.range, dist)
+		Brain.touch()
 	end
 	Observer.record("hurt", nil, {
 		dmg = math.floor(dmg + 0.5),
@@ -2145,6 +2316,7 @@ end
 
 -- Keep a platform's speed (EMA) and direction. Parts that never move are not stored.
 function Observer.learnPlatform(key, d, speed)
+	Brain.touch()
 	local plats = Core.Brain.data.platforms
 	local p = plats[key]
 	if not p then
@@ -2178,6 +2350,7 @@ function Observer.foeProfile(name)
 end
 
 function Observer.scanFoes(step)
+	Brain.touch()
 	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
 	local prev = Observer.foePrev
 	Observer.foePrev = nil
@@ -2365,6 +2538,7 @@ function Observer.finishEffect()
 		if last and cds and now - last >= COOLDOWN_MIN then
 			local gap = now - last
 			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
+			Brain.touch()
 		end
 		Observer.lastHit[p.key] = now
 	end
@@ -2553,11 +2727,55 @@ local function longest(sessions)
 	return best
 end
 
+-- The session a replay plays, shaped by the method. "effective" keeps every
+-- stride-th action (timing is kept, so the replay lasts as long as the original).
+function Optimize.prepare(s, method, t)
+	if method ~= "effective" or not s then
+		return s
+	end
+	local budget = math.max(1, (t and t.budget) or 400)
+	local n = #s.actions
+	local stride = math.max(1, math.ceil(n / budget))
+	if stride <= 1 then
+		return s
+	end
+	local thin = {}
+	for i, a in ipairs(s.actions) do
+		if (i - 1) % stride == 0 then
+			table.insert(thin, a)
+		end
+	end
+	return { id = s.id, type = s.type, actions = thin }
+end
+
+-- Every non-empty session, longest first, up to the brain's kept limit. A replay
+-- that loops moves to the next one, so it does not copy a single recording forever.
+function Optimize.rotation(pl)
+	local list = {}
+	for _, s in ipairs(pl.sess) do
+		if #(s.actions or {}) >= 3 then
+			table.insert(list, s)
+		end
+	end
+	table.sort(list, function(a, b)
+		return #a.actions > #b.actions
+	end)
+	local limit = (pl.tune and pl.tune.maxSessions) or #list
+	while #list > limit do
+		table.remove(list)
+	end
+	return list
+end
+
 -- Pick what a replay should play. Returns the session (with `actions`) and,
 -- for moe, the expert that was chosen. Returns nil when there is nothing to play.
-function Optimize.selectSession(pl, goal)
+-- plain = true (thinking off) skips the expert gate and plays the standard choice.
+function Optimize.selectSession(pl, goal, plain)
 	local t = pl.tune or {}
 	local method = t.method or "standard"
+	if plain and method == "moe" then
+		method = "standard"
+	end
 	if #pl.sess == 0 then
 		return nil
 	end
@@ -2588,23 +2806,7 @@ function Optimize.selectSession(pl, goal)
 		return { id = best.id, type = best.type, expert = expert, weights = weights, actions = acts }, expert
 	end
 
-	local best = longest(pl.sess)
-	if method == "effective" and best then
-		local budget = math.max(1, t.budget or 400)
-		local n = #best.actions
-		local stride = math.max(1, math.ceil(n / budget))
-		if stride > 1 then
-			local thin = {}
-			for i, a in ipairs(best.actions) do
-				if (i - 1) % stride == 0 then
-					table.insert(thin, a)
-				end
-			end
-			-- Timing is kept, so the thinned replay runs for the same duration.
-			return { id = best.id, type = best.type, actions = thin }
-		end
-	end
-	return best
+	return Optimize.prepare(longest(pl.sess), method, t)
 end
 
 -- Clone targeting: score adjustment for a map cell.
@@ -2718,14 +2920,41 @@ __factories["modules/sense"] = function()
 -- the logic learner that records which triggers the player uses.
 
 local Core = __require("modules/core")
+local Perf = __require("modules/perf")
 local Learning = __require("modules/learning")
 
 local Sense = {}
 
 -- Vision: a fan of rays from the head, along the camera's look direction.
-local Vision = { range = 40, fov = 50, rays = 5, interval = 0.5, hits = {} }
+local Vision = { range = 40, fov = 50, interval = 0.5, hits = {} }
 local vparams = RaycastParams.new()
 vparams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- The most rays each perf tier allows. A slow device gets fewer, whatever the player typed.
+local TIER_RAY_CAP = { [1] = 20, [2] = 20, [3] = 12, [4] = 6, [5] = 3 }
+
+-- Rays the player asked for, limited to the hard maximum and the tier cap.
+function Vision.raysAllowed()
+	return math.min(Core.RAYS_MAX, TIER_RAY_CAP[Perf.tier] or 3)
+end
+
+function Vision.rays()
+	return math.clamp(Core.Settings.rays or 5, 1, Vision.raysAllowed())
+end
+
+-- Typed input from the UI. Returns ok, and the message or the rays now in use.
+function Vision.setRays(text)
+	local n = tonumber(text)
+	if not n or n ~= n then
+		return false, "Type a whole number from 1 to " .. Core.RAYS_MAX
+	end
+	n = math.floor(n)
+	if n < 1 or n > Core.RAYS_MAX then
+		return false, "Rays must be from 1 to " .. Core.RAYS_MAX
+	end
+	Core.Settings.rays = n
+	return true, Vision.rays()
+end
 
 function Vision.scan(origin, cf)
 	local char = Core.LocalPlayer.Character
@@ -2734,7 +2963,7 @@ function Vision.scan(origin, cf)
 	end
 	local hits = {}
 	local half = math.rad(Vision.fov / 2)
-	local n = Vision.rays
+	local n = Vision.rays()
 	for i = 0, n - 1 do
 		local a = -half
 		if n > 1 then
@@ -2750,28 +2979,51 @@ function Vision.scan(origin, cf)
 	return hits
 end
 
--- Scanner: finds proximity prompts and RemoteEvents, refreshed every 8 seconds.
-local Scanner = { prompts = {}, remotes = {}, lastScan = -100, interval = 8 }
+-- Scanner: proximity prompts are tracked by events (no per-interval workspace scan),
+-- RemoteEvents are refreshed once a minute.
+local Scanner = { prompts = {}, remotes = {}, lastRemotes = -100, remoteInterval = 60, ready = false }
 
-function Scanner.scan(force)
-	local now = os.clock()
-	if not force and now - Scanner.lastScan < Scanner.interval then
+local function trackPrompt(obj)
+	if obj:IsA("ProximityPrompt") then
+		Scanner.prompts[obj] = { action = obj.ActionText, hold = obj.HoldDuration, parent = obj.Parent }
+	end
+end
+
+-- Call once at startup. One full scan, then events keep the set up to date.
+function Scanner.init()
+	if Scanner.ready then
 		return
 	end
-	Scanner.lastScan = now
-	local prompts, remotes = {}, {}
+	Scanner.ready = true
 	for _, obj in ipairs(workspace:GetDescendants()) do
-		if obj:IsA("ProximityPrompt") then
-			prompts[obj] = { action = obj.ActionText, hold = obj.HoldDuration, parent = obj.Parent }
-		end
+		trackPrompt(obj)
 	end
+	workspace.DescendantAdded:Connect(trackPrompt)
+	workspace.DescendantRemoving:Connect(function(obj)
+		Scanner.prompts[obj] = nil
+	end)
+	Scanner.scanRemotes(true)
+end
+
+function Scanner.scanRemotes(force)
+	local now = os.clock()
+	if not force and now - Scanner.lastRemotes < Scanner.remoteInterval then
+		return
+	end
+	Scanner.lastRemotes = now
+	local remotes = {}
 	for _, obj in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
 		if obj:IsA("RemoteEvent") then
 			remotes[obj.Name] = obj
 		end
 	end
-	Scanner.prompts = prompts
 	Scanner.remotes = remotes
+end
+
+-- Called from the main loop. Cheap: remotes only change once a minute at most.
+function Scanner.scan(force)
+	Scanner.init()
+	Scanner.scanRemotes(force)
 end
 
 -- Logic learner: remembers which remotes and prompts the player triggers.
@@ -2924,6 +3176,7 @@ local Clone = __require("modules/clone")
 local Ghost = __require("modules/ghost")
 local Perf = __require("modules/perf")
 local Optimize = __require("modules/optimize")
+local Sense = __require("modules/sense")
 
 local UI = {
 	visible = true,
@@ -3282,6 +3535,42 @@ function UI.setCap(n)
 	UI.refresh()
 end
 
+function UI.toggleThinking()
+	Core.Settings.thinking = not Core.thinking()
+	Brain.saveSettings()
+	UI.toast(Core.thinking() and "🧠 Thinking ON" or "⚡ Thinking OFF: fast, no budget or goal choices")
+	UI.renderSettings()
+	UI.refresh()
+end
+
+-- Step the replay speed through 1x, 2x, 4x.
+function UI.cycleSpeed()
+	local nextSpeed = Core.SPEEDS[1]
+	for i, v in ipairs(Core.SPEEDS) do
+		if v == Core.Settings.speed then
+			nextSpeed = Core.SPEEDS[i % #Core.SPEEDS + 1]
+		end
+	end
+	Core.Settings.speed = nextSpeed
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+-- Typed or stepped ray count. Out-of-range input is refused with the limit.
+function UI.setRays(text)
+	local ok, info = Sense.Vision.setRays(text)
+	if not ok then
+		UI.toast("⚠️ " .. info)
+	else
+		local effective = Sense.Vision.rays()
+		if effective < Core.Settings.rays then
+			UI.toast(string.format("👁 Raycasts set to %d, but this device uses %d", Core.Settings.rays, effective))
+		end
+	end
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
 function UI.toggleTheme()
 	Core.Settings.theme = Theme.isDark and "light" or "dark"
 	Brain.saveSettings()
@@ -3295,6 +3584,7 @@ end
 local function buildHome(page)
 	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
 	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
+	UI.L.train = label(page, "", 30, Theme.c.warn, 10)
 	UI.L.stats = label(page, "", 14, Theme.c.txt, 11)
 	UI.L.perf = label(page, "", 14, Theme.c.dim, 10)
 
@@ -3338,7 +3628,7 @@ local function buildHome(page)
 		UI.refresh()
 	end))
 	track(UI.B.save.MouseButton1Click:Connect(function()
-		if Brain.save() then
+		if Brain.save(true) then
 			UI.toast("💾 Saved " .. Core.Brain.name)
 		else
 			UI.toast("⚠️ Load a brain first (Brains tab)")
@@ -3380,6 +3670,13 @@ local function buildSettings(page)
 	UI.B.theme = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(UI.B.theme.MouseButton1Click:Connect(UI.toggleTheme))
 
+	UI.B.thinking = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.thinking.MouseButton1Click:Connect(UI.toggleThinking))
+	label(page, "Thinking is the token budget and the goal choices. Turn it off for faster replay with no waiting or deciding.", 30, Theme.c.dim, 10)
+
+	UI.B.speed = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.speed.MouseButton1Click:Connect(UI.cycleSpeed))
+
 	UI.L.cap = label(page, "", 16, Theme.c.txt, 12, true)
 	local row = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 28),
@@ -3395,6 +3692,39 @@ local function buildSettings(page)
 	end))
 	track(plus.MouseButton1Click:Connect(function()
 		UI.setCap(Core.Settings.tokens + 100)
+	end))
+
+	-- Raycasts: typed number, with steppers. The device tier can cap it lower.
+	UI.L.rays = label(page, "", 30, Theme.c.txt, 12, true)
+	local rrow = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local rminus = button(rrow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	rminus.Position = UDim2.new(0, 0, 0, 0)
+	local rplus = button(rrow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	rplus.Position = UDim2.new(1, -34, 0, 0)
+	UI.B.rayBox = new("TextBox", {
+		Size = UDim2.new(1, -78, 1, 0),
+		Position = UDim2.new(0, 38, 0, 0),
+		BackgroundColor3 = Theme.c.panel,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		PlaceholderText = "1-" .. Core.RAYS_MAX,
+		Text = "",
+		ClearTextOnFocus = false,
+		BorderSizePixel = 0,
+	}, rrow)
+	track(UI.B.rayBox.FocusLost:Connect(function()
+		UI.setRays(UI.B.rayBox.Text)
+	end))
+	track(rminus.MouseButton1Click:Connect(function()
+		UI.setRays(tostring(Core.Settings.rays - 1))
+	end))
+	track(rplus.MouseButton1Click:Connect(function()
+		UI.setRays(tostring(Core.Settings.rays + 1))
 	end))
 
 	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
@@ -3421,7 +3751,17 @@ function UI.renderSettings()
 		return
 	end
 	UI.B.theme.Text = Theme.isDark and "☀️ Switch to light theme" or "🌙 Switch to dark theme"
+	UI.B.thinking.Text = Core.thinking() and "🧠 Thinking: ON (token budget and goal choices)"
+		or "⚡ Thinking: OFF (fast, no budget, no goal choices)"
+	UI.B.speed.Text = "⏩ Replay speed: " .. Core.Settings.speed .. "x"
 	UI.L.cap.Text = "🪙 Token cap: " .. Core.Settings.tokens
+	UI.L.rays.Text = string.format(
+		"👁 Raycasts: %d (this device allows %d, max %d)",
+		Core.Settings.rays,
+		Sense.Vision.raysAllowed(),
+		Core.RAYS_MAX
+	)
+	UI.B.rayBox.Text = tostring(Core.Settings.rays)
 	local k = Core.Settings.keys
 	UI.L.keys.Text = string.format(
 		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
@@ -3809,6 +4149,13 @@ function UI.build()
 	UI.refresh()
 end
 
+-- Write a label only when its text changed (avoids needless GUI updates every second).
+local function setText(obj, text)
+	if obj.Text ~= text then
+		obj.Text = text
+	end
+end
+
 -- Live numbers. Called about once a second by the main loop.
 function UI.refresh()
 	if not UI.screen or not UI.L.mode then
@@ -3824,22 +4171,26 @@ function UI.refresh()
 	end
 
 	local mode = Clone.active and "clone" or AI.mode
-	L.mode.Text = (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or "")
+	setText(L.mode, (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or ""))
 	L.mode.TextColor3 = modeColor(mode, active)
-	L.goal.Text = string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
-	L.stats.Text = string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0)
-	L.perf.Text = string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB())
+	L.goal.Text = Core.thinking() and string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
+		or "Thinking off: no goal choices"
+	local tr = Brain.training(pl)
+	local mins = math.floor(tr.secs / 60)
+	setText(L.train, string.format("🎓 Trained %dm %02ds over %d session(s). %s", mins, math.floor(tr.secs) % 60, tr.sessions, tr.msg))
+	setText(L.stats, string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0))
+	setText(L.perf, string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB()))
 
 	setBar("tok", T.cur / T.max * 100, string.format("%d/%d", math.floor(T.cur), T.max))
 	setBar("move", pl.conf.move)
 	setBar("ui", pl.conf.ui)
 	setBar("seq", pl.conf.seq)
 
-	B.observer.Text = Observer.active and "⏹ Stop observing" or "👁 Observe"
-	B.ghost.Text = AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay"
-	B.clone.Text = Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)"
-	B.lend.Text = AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend"
-	B.pause.Text = AI.paused and "▶ Resume" or "⏸ Pause"
+	setText(B.observer, Observer.active and "⏹ Stop observing" or "👁 Observe")
+	setText(B.ghost, AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay")
+	setText(B.clone, Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)")
+	setText(B.lend, AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend")
+	setText(B.pause, AI.paused and "▶ Resume" or "⏸ Pause")
 	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
 	end
@@ -3888,6 +4239,7 @@ local function init()
 	-- Settings + brain list only. No brain is loaded automatically.
 	local imported = Brain.init()
 	Perf.profile()
+	Sense.Scanner.init()
 	Core.Tokens.max = Core.Settings.tokens
 	Core.Tokens.cur = Core.Tokens.max -- start each session with a full token budget
 	UI.build()

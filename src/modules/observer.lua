@@ -111,6 +111,7 @@ function Observer.record(act, pos, data)
 	if not d and pos then
 		d = { x = pos.X, y = pos.Y, z = pos.Z }
 	end
+	Brain.touch()
 	local entry = { type = act, t = os.clock() - s.start, data = d }
 	s.actions[#s.actions + 1] = entry
 	if act == "move" and pos then
@@ -237,6 +238,7 @@ function Observer.onHurt(dmg)
 	if model and dist then
 		local f = Observer.foeProfile(model.Name)
 		f.range = math.max(f.range, dist)
+		Brain.touch()
 	end
 	Observer.record("hurt", nil, {
 		dmg = math.floor(dmg + 0.5),
@@ -280,6 +282,7 @@ end
 
 -- Keep a platform's speed (EMA) and direction. Parts that never move are not stored.
 function Observer.learnPlatform(key, d, speed)
+	Brain.touch()
 	local plats = Core.Brain.data.platforms
 	local p = plats[key]
 	if not p then
@@ -313,6 +316,7 @@ function Observer.foeProfile(name)
 end
 
 function Observer.scanFoes(step)
+	Brain.touch()
 	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
 	local prev = Observer.foePrev
 	Observer.foePrev = nil
@@ -500,6 +504,7 @@ function Observer.finishEffect()
 		if last and cds and now - last >= COOLDOWN_MIN then
 			local gap = now - last
 			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
+			Brain.touch()
 		end
 		Observer.lastHit[p.key] = now
 	end

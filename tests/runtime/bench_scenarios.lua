@@ -93,7 +93,11 @@ for _, sessions in ipairs({ 10, 50 }) do
 		end
 		pl.sess[s] = { id = s, type = "self", start = 0, actions = acts }
 	end
-	report("brain save (200 actions/session)", sessions, per(3, function()
+	report("brain save, changed (200/session)", sessions, per(3, function()
+		Brain.touch()
+		Brain.save()
+	end))
+	report("brain save, unchanged (skipped)", sessions, per(50, function()
 		Brain.save()
 	end))
 end

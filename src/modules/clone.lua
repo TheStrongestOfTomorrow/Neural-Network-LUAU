@@ -63,6 +63,7 @@ local function crowdTick(dt)
 							data = { x = pos.X, y = pos.Y, z = pos.Z },
 						}
 						Brain.mark(pos, "crowd_visited")
+						Brain.touch()
 						C.afk = 0
 					end
 				end
@@ -187,9 +188,15 @@ function C.start()
 		Core.toast("⚠️ Observe first!")
 		return false
 	end
-	if not Brain.gate(pl) then
-		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Observe more.", math.floor(pl.conf.seq), pl.tune.minConf))
-		return false
+	-- Low confidence does not block exploring: the clone wanders the known map and
+	-- learns, instead of copying a recording the brain is not yet sure of.
+	local exploring = not Brain.gate(pl)
+	if exploring then
+		Core.toast(string.format(
+			"🫥 Confidence %d%% is below %d%%: exploring on its own. Train longer for better copies.",
+			math.floor(pl.conf.seq),
+			pl.tune.minConf
+		))
 	end
 	Core.destroy(C.model)
 	C.model = Core.makeGhost("AdaptivityAI_Clone")
@@ -199,6 +206,7 @@ function C.start()
 	end
 	C.active = true
 	C.curious = true
+	C.exploring = exploring
 	C.sess = Core.newSession("curious")
 	C.stepIdx = 1
 	C.stuck = 0

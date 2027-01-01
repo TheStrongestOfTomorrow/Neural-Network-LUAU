@@ -64,7 +64,14 @@ Update it when a phase finishes.
 
 ## Phase 3: Quality and performance
 
-- ⬜ Benchmark harness: time and memory per operation, recorded per commit, so claims about speed are measured.
+- ✅ Benchmark harness (`tools/bench.py`): times the hot paths on the Lua runtime. Measures before and after each change.
+- ✅ Brain save skips writes when nothing changed; a forced write on switch, unload, and "Save now". Saves during idle cost nothing.
+- ✅ Proximity prompts tracked by events instead of a full workspace scan every 8 seconds; remotes refreshed once a minute.
+- ✅ Raycast count is a typed setting with a hard maximum (20) and a per-tier cap.
+- ✅ Replay speed (1x, 2x, 4x) and a Thinking switch that turns off the token budget and goal choices.
+- ✅ Training time shown with a level and a warning; replay rotates through sessions instead of copying one; clone explores when confidence is low.
+- ⬜ Chunked brain storage: write only the sessions that changed. A changed save still re-encodes the whole brain (about the same cost as before), so this is the next real save speed-up.
+- ⬜ Measure the changed-save cost on a real executor, where JSON encoding is native. The benchmark here goes through a Python bridge for JSON, so its absolute numbers are high.
 - ⬜ Reduce per-brain memory: compact session storage and map-cell merging, measured before and after.
 - ⬜ Replay accuracy: compare Ghost's path with the recorded path and report the error.
 - ⬜ Fix the known gap: Ghost replays one frame per step. Verify it in a live game before changing it.

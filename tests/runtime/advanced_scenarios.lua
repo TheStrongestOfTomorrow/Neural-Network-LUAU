@@ -97,11 +97,33 @@ local swings = {
 	{ type = "attack", t = 0.1, data = { tool = "Sword" } },
 	{ type = "attack", t = 1.2, data = { tool = "Sword" } },
 }
+-- One pass only (no loop): swing 1 plays, swing 2 is inside the cooldown, and
+-- swing 3 plays only when the learned cooldown has passed by then.
+local wasLoop = Ghost.loop
+Ghost.loop = false
 Ghost.replay = { sess = { actions = swings }, idx = 1, clock = 0, last = {} }
 for _ = 1, 26 do
 	Ghost.tick(0.05)
 end
-check(__activated == 2, "replay skips the swing still cooling down (2 of 3 swings play)")
+check(__activated == (1.15 >= cd and 2 or 1), "replay skips the swing still cooling down")
+
+-- A restarted loop is not blocked by cooldown times from the previous pass.
+-- A one-swing recording wraps every tick; with a 0.5 s cooldown, the second
+-- pass must still swing (the bug kept the old time and blocked it).
+__activated = 0
+Core.AI.mode = "lend" -- the one-pass replay above ended and set the mode back to idle
+local wolfH = goblin("Wolf", Vector3.new(3, 0, 0), 500) -- a swing needs an enemy in reach
+Core.foesDirty = true
+Core.Brain.data.cooldowns["tool:Sword"] = 0.5
+Ghost.loop = true
+Ghost.replay = { sess = { actions = { { type = "attack", t = 0.0, data = { tool = "Sword" } } } }, idx = 1, clock = 0, last = {} }
+Ghost.tick(0.05)
+Ghost.tick(0.05)
+check(__activated == 2, "a restarted loop is not blocked by the previous pass's cooldown")
+Core.Brain.data.cooldowns["tool:Sword"] = cd
+wolfH.Health = 0
+Core.foesDirty = true
+Ghost.loop = wasLoop
 dummyH.Health = 0
 Core.foesDirty = true
 

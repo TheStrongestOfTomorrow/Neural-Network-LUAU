@@ -37,6 +37,12 @@ Core.WM = {}
 Core.Settings = {
 	theme = "light",
 	tokens = 500,
+	-- Thinking: the token budget and goal decisions. Off = no budget, no goal choice.
+	thinking = true,
+	-- Replay speed multiplier (1, 2 or 4). Scales how fast a replay plays back.
+	speed = 1,
+	-- Raycasts used for vision. Clamped to Core.RAYS_MAX and to the perf tier cap.
+	rays = 5,
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
 }
 
@@ -63,8 +69,19 @@ function Core.tokensRegen(dt)
 	T.cur = math.min(T.max, T.cur + T.rate * dt)
 end
 
+-- Hard limits for user settings (also the typed-input limits in the UI).
+Core.RAYS_MAX = 20
+Core.SPEEDS = { 1, 2, 4 }
+
+function Core.thinking()
+	return Core.Settings.thinking ~= false
+end
+
 function Core.tokensSpend(n)
 	local T = Core.Tokens
+	if not Core.thinking() then
+		return true -- thinking off: recording is not budgeted
+	end
 	if T.cur < n then
 		return false
 	end

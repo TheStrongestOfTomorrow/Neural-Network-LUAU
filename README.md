@@ -41,6 +41,30 @@ Replay walks the character to the part's current position, or to where it was if
 - **Cooldowns:** the gap between a tool's effective uses is learned per brain. Replay skips a use that would happen while the tool is still cooling down.
 - Other players' characters are never treated as enemies.
 
+## Training time (read this first)
+
+The AI copies what you recorded. It gets better the longer you train:
+
+- **Under 2 minutes:** it is just started. It copies what it saw, and a single session is copied exactly. The app warns you.
+- **2 to 10 minutes:** it is learning. With the Standard and Effective optimizers, each loop of a replay uses the next recorded session, so it does not copy one recording forever. Mixture of experts picks one expert's session by goal instead.
+- **10 minutes or more:** a solid base. Keep recording for more variety.
+
+The Home tab shows your total recorded time and this level. If confidence is still too low, **Clone (curious)** does not refuse: it explores the known map on its own while you train. Ghost and Lend still wait for confidence, so they never copy a recording the brain is not sure of.
+
+## Speed, thinking, and raycasts (Settings tab)
+
+- **🧠 Thinking (on by default):** the token budget that limits recording and saving, and the goal choices (which expert the Mixture of experts picks). Turn it **off** for faster play with no waiting and no deciding: recording is not budgeted, the goal stays "explore", and replay plays the plain standard session.
+- **⏩ Replay speed:** 1x, 2x, or 4x. Scales how fast a replay plays back, including cooldowns.
+- **👁 Raycasts:** how many rays vision uses. Type a number from 1 to 20 (the hard maximum), or use the + and − buttons. A slower device is capped by its perf tier: 20 rays on fast devices, 12 on mid, 6 on low, 3 on the lowest. The Settings page shows the cap your device allows.
+
+## Speed and lag
+
+- Proximity prompts are tracked by events when they appear and disappear, instead of a full workspace scan every few seconds.
+- RemoteEvents are refreshed once a minute.
+- The enemy list is cached and rebuilt only when the world changes or every half second.
+- A brain is written only when something changed (or every 5 minutes as a safety net). Idle brains cost nothing to save. "Save now" always writes.
+- Labels on the panel are updated only when their text changes.
+
 ## Brains
 
 Every game can have **many brains**. Each brain is one saved memory, and every brain is kept until you delete it.

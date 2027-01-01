@@ -120,10 +120,14 @@ function G.start(mode)
 		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Train more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
-	local sess, expert = Optimize.selectSession(pl, Insight.goal)
+	local sess, expert = Optimize.selectSession(pl, Insight.goal, not Core.thinking())
 	if not sess or #sess.actions == 0 then
 		Core.toast(expert and ("⚠️ No " .. expert .. " actions learned yet") or "⚠️ Train AI first")
 		return false
+	end
+	local tr = Brain.training(pl)
+	if tr.level == "short" or tr.level == "none" or tr.sessions == 1 then
+		Core.toast("⚠️ " .. tr.msg .. " Clone (curious) explores on its own meanwhile.")
 	end
 	local _, _, hum = Core.char()
 	if mode == "lend" then
@@ -139,7 +143,24 @@ function G.start(mode)
 			return false
 		end
 	end
-	G.replay = { sess = sess, idx = 1, clock = 0, last = {} }
+	-- Without an expert gate, a looping replay rotates through the other sessions.
+	local pool = (not expert) and Optimize.rotation(pl) or nil
+	local pi = 1
+	for i, s2 in ipairs(pool or {}) do
+		if s2 == sess then
+			pi = i
+		end
+	end
+	G.replay = {
+		sess = sess,
+		idx = 1,
+		clock = 0,
+		last = {},
+		pool = pool,
+		pi = pi,
+		method = pl.tune.method,
+		tune = pl.tune,
+	}
 	AI.mode = mode
 	Core.toast(mode == "ghost" and "👻 Ghost replay ON" or "🤖 Lend ON (F to reclaim)")
 	return true
@@ -187,7 +208,7 @@ function G.tick(dt)
 		G.stop("⚠️ Empty replay")
 		return
 	end
-	R.clock += dt
+	R.clock += dt * math.clamp(Core.Settings.speed or 1, 1, 4)
 	while R.idx <= n and acts[R.idx].t <= R.clock do
 		local a = acts[R.idx]
 		local key = cooldownKey(a)
@@ -205,6 +226,11 @@ function G.tick(dt)
 		if G.loop then
 			R.idx = 1
 			R.clock = 0
+			R.last = {} -- cooldown times belong to the previous loop's clock
+			if R.pool and #R.pool > 1 then
+				R.pi = R.pi % #R.pool + 1
+				R.sess = Optimize.prepare(R.pool[R.pi], R.method, R.tune)
+			end
 		else
 			G.stop("✅ Replay finished")
 		end

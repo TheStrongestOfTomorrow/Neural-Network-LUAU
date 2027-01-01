@@ -25,7 +25,14 @@ V3.__index = function(t, k)
 end
 Vector3 = { new = function(x, y, z) return setmetatable({X=x or 0, Y=y or 0, Z=z or 0}, V3) end }
 Vector3.zero = Vector3.new(0, 0, 0)
-CFrame = { new = function(x, y, z) return { X=x or 0, Y=y or 0, Z=z or 0 } end,
+local CF = {}
+CF.__index = CF
+CF.__mul = function(a, b) -- a CFrame times anything keeps the left side's position
+	return setmetatable({ Position = a.Position, LookVector = a.LookVector, X = a.X, Y = a.Y, Z = a.Z }, CF)
+end
+CFrame = { new = function(x, y, z)
+	return setmetatable({ X=x or 0, Y=y or 0, Z=z or 0, Position = Vector3.new(x or 0, y or 0, z or 0), LookVector = Vector3.new(0, 0, -1) }, CF)
+end,
 	Angles = function() return {} end }
 UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
 UDim2 = { new = function(xs, xo, ys, yo)
@@ -55,6 +62,24 @@ Inst.__index = function(t, k)
 				end
 				rawset(self, "_parent", nil)
 			end
+		end
+	end
+	if k == "CFrame" and rawget(t, "ClassName") == "Part" then
+		-- A part's CFrame: a position and a look direction (facing +Z).
+		local pos = props.Position or Vector3.zero
+		return { Position = pos, LookVector = Vector3.new(0, 0, -1), X = pos.X, Y = pos.Y, Z = pos.Z }
+	end
+	if k == "Clone" then
+		-- Deep copy of properties and children (enough for the clone tests).
+		return function(self)
+			local c = Instance_new(rawget(self, "ClassName"))
+			for pk, pv in pairs(rawget(self, "_props")) do
+				c._props[pk] = pv
+			end
+			for _, child in ipairs(rawget(self, "_children")) do
+				child:Clone().Parent = c
+			end
+			return c
 		end
 	end
 	if k == "GetChildren" then
@@ -117,11 +142,25 @@ Inst.__index = function(t, k)
 			return { Disconnect = function() end }
 		end }
 	end
-	if type(k) == "string" and (k:match("Click$") or k:match("Activated$") or k:match("Added$") or k:match("Began$") or k:match("Ended$")
+	if type(k) == "string" and (k:match("Click$") or k:match("Activated$") or k:match("Added$") or k:match("Removing$") or k:match("FocusLost$") or k:match("Began$") or k:match("Ended$")
 		or k:match("Changed$") or k:match("Triggered$") or k:match("Chatted$")) then
-		return { name = k, owner = t, Connect = function(self, fn) return { Disconnect = function() end, fn = fn } end }
+		return { name = k, owner = t, Connect = function(self, fn)
+			if k:match("^Descendant") then
+				-- Tests fire these through __fireDescendant(owner, signalName, child).
+				__signals = __signals or {}
+				__signals[t] = __signals[t] or {}
+				__signals[t][k] = __signals[t][k] or {}
+				table.insert(__signals[t][k], fn)
+			end
+			return { Disconnect = function() end, fn = fn }
+		end }
 	end
 	return nil
+end
+function __fireDescendant(owner, signal, child)
+	for _, fn in ipairs((__signals and __signals[owner] and __signals[owner][signal]) or {}) do
+		fn(child)
+	end
 end
 Inst.__newindex = function(t, k, v)
 	if k == "Parent" then

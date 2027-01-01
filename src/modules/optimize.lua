@@ -128,11 +128,55 @@ local function longest(sessions)
 	return best
 end
 
+-- The session a replay plays, shaped by the method. "effective" keeps every
+-- stride-th action (timing is kept, so the replay lasts as long as the original).
+function Optimize.prepare(s, method, t)
+	if method ~= "effective" or not s then
+		return s
+	end
+	local budget = math.max(1, (t and t.budget) or 400)
+	local n = #s.actions
+	local stride = math.max(1, math.ceil(n / budget))
+	if stride <= 1 then
+		return s
+	end
+	local thin = {}
+	for i, a in ipairs(s.actions) do
+		if (i - 1) % stride == 0 then
+			table.insert(thin, a)
+		end
+	end
+	return { id = s.id, type = s.type, actions = thin }
+end
+
+-- Every non-empty session, longest first, up to the brain's kept limit. A replay
+-- that loops moves to the next one, so it does not copy a single recording forever.
+function Optimize.rotation(pl)
+	local list = {}
+	for _, s in ipairs(pl.sess) do
+		if #(s.actions or {}) >= 3 then
+			table.insert(list, s)
+		end
+	end
+	table.sort(list, function(a, b)
+		return #a.actions > #b.actions
+	end)
+	local limit = (pl.tune and pl.tune.maxSessions) or #list
+	while #list > limit do
+		table.remove(list)
+	end
+	return list
+end
+
 -- Pick what a replay should play. Returns the session (with `actions`) and,
 -- for moe, the expert that was chosen. Returns nil when there is nothing to play.
-function Optimize.selectSession(pl, goal)
+-- plain = true (thinking off) skips the expert gate and plays the standard choice.
+function Optimize.selectSession(pl, goal, plain)
 	local t = pl.tune or {}
 	local method = t.method or "standard"
+	if plain and method == "moe" then
+		method = "standard"
+	end
 	if #pl.sess == 0 then
 		return nil
 	end
@@ -163,23 +207,7 @@ function Optimize.selectSession(pl, goal)
 		return { id = best.id, type = best.type, expert = expert, weights = weights, actions = acts }, expert
 	end
 
-	local best = longest(pl.sess)
-	if method == "effective" and best then
-		local budget = math.max(1, t.budget or 400)
-		local n = #best.actions
-		local stride = math.max(1, math.ceil(n / budget))
-		if stride > 1 then
-			local thin = {}
-			for i, a in ipairs(best.actions) do
-				if (i - 1) % stride == 0 then
-					table.insert(thin, a)
-				end
-			end
-			-- Timing is kept, so the thinned replay runs for the same duration.
-			return { id = best.id, type = best.type, actions = thin }
-		end
-	end
-	return best
+	return Optimize.prepare(longest(pl.sess), method, t)
 end
 
 -- Clone targeting: score adjustment for a map cell.

@@ -14,6 +14,7 @@ local Clone = require(script.Parent.clone)
 local Ghost = require(script.Parent.ghost)
 local Perf = require(script.Parent.perf)
 local Optimize = require(script.Parent.optimize)
+local Sense = require(script.Parent.sense)
 
 local UI = {
 	visible = true,
@@ -372,6 +373,42 @@ function UI.setCap(n)
 	UI.refresh()
 end
 
+function UI.toggleThinking()
+	Core.Settings.thinking = not Core.thinking()
+	Brain.saveSettings()
+	UI.toast(Core.thinking() and "🧠 Thinking ON" or "⚡ Thinking OFF: fast, no budget or goal choices")
+	UI.renderSettings()
+	UI.refresh()
+end
+
+-- Step the replay speed through 1x, 2x, 4x.
+function UI.cycleSpeed()
+	local nextSpeed = Core.SPEEDS[1]
+	for i, v in ipairs(Core.SPEEDS) do
+		if v == Core.Settings.speed then
+			nextSpeed = Core.SPEEDS[i % #Core.SPEEDS + 1]
+		end
+	end
+	Core.Settings.speed = nextSpeed
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+-- Typed or stepped ray count. Out-of-range input is refused with the limit.
+function UI.setRays(text)
+	local ok, info = Sense.Vision.setRays(text)
+	if not ok then
+		UI.toast("⚠️ " .. info)
+	else
+		local effective = Sense.Vision.rays()
+		if effective < Core.Settings.rays then
+			UI.toast(string.format("👁 Raycasts set to %d, but this device uses %d", Core.Settings.rays, effective))
+		end
+	end
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
 function UI.toggleTheme()
 	Core.Settings.theme = Theme.isDark and "light" or "dark"
 	Brain.saveSettings()
@@ -385,6 +422,7 @@ end
 local function buildHome(page)
 	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
 	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
+	UI.L.train = label(page, "", 30, Theme.c.warn, 10)
 	UI.L.stats = label(page, "", 14, Theme.c.txt, 11)
 	UI.L.perf = label(page, "", 14, Theme.c.dim, 10)
 
@@ -428,7 +466,7 @@ local function buildHome(page)
 		UI.refresh()
 	end))
 	track(UI.B.save.MouseButton1Click:Connect(function()
-		if Brain.save() then
+		if Brain.save(true) then
 			UI.toast("💾 Saved " .. Core.Brain.name)
 		else
 			UI.toast("⚠️ Load a brain first (Brains tab)")
@@ -470,6 +508,13 @@ local function buildSettings(page)
 	UI.B.theme = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(UI.B.theme.MouseButton1Click:Connect(UI.toggleTheme))
 
+	UI.B.thinking = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.thinking.MouseButton1Click:Connect(UI.toggleThinking))
+	label(page, "Thinking is the token budget and the goal choices. Turn it off for faster replay with no waiting or deciding.", 30, Theme.c.dim, 10)
+
+	UI.B.speed = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.speed.MouseButton1Click:Connect(UI.cycleSpeed))
+
 	UI.L.cap = label(page, "", 16, Theme.c.txt, 12, true)
 	local row = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 28),
@@ -485,6 +530,39 @@ local function buildSettings(page)
 	end))
 	track(plus.MouseButton1Click:Connect(function()
 		UI.setCap(Core.Settings.tokens + 100)
+	end))
+
+	-- Raycasts: typed number, with steppers. The device tier can cap it lower.
+	UI.L.rays = label(page, "", 30, Theme.c.txt, 12, true)
+	local rrow = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local rminus = button(rrow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	rminus.Position = UDim2.new(0, 0, 0, 0)
+	local rplus = button(rrow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	rplus.Position = UDim2.new(1, -34, 0, 0)
+	UI.B.rayBox = new("TextBox", {
+		Size = UDim2.new(1, -78, 1, 0),
+		Position = UDim2.new(0, 38, 0, 0),
+		BackgroundColor3 = Theme.c.panel,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		PlaceholderText = "1-" .. Core.RAYS_MAX,
+		Text = "",
+		ClearTextOnFocus = false,
+		BorderSizePixel = 0,
+	}, rrow)
+	track(UI.B.rayBox.FocusLost:Connect(function()
+		UI.setRays(UI.B.rayBox.Text)
+	end))
+	track(rminus.MouseButton1Click:Connect(function()
+		UI.setRays(tostring(Core.Settings.rays - 1))
+	end))
+	track(rplus.MouseButton1Click:Connect(function()
+		UI.setRays(tostring(Core.Settings.rays + 1))
 	end))
 
 	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
@@ -511,7 +589,17 @@ function UI.renderSettings()
 		return
 	end
 	UI.B.theme.Text = Theme.isDark and "☀️ Switch to light theme" or "🌙 Switch to dark theme"
+	UI.B.thinking.Text = Core.thinking() and "🧠 Thinking: ON (token budget and goal choices)"
+		or "⚡ Thinking: OFF (fast, no budget, no goal choices)"
+	UI.B.speed.Text = "⏩ Replay speed: " .. Core.Settings.speed .. "x"
 	UI.L.cap.Text = "🪙 Token cap: " .. Core.Settings.tokens
+	UI.L.rays.Text = string.format(
+		"👁 Raycasts: %d (this device allows %d, max %d)",
+		Core.Settings.rays,
+		Sense.Vision.raysAllowed(),
+		Core.RAYS_MAX
+	)
+	UI.B.rayBox.Text = tostring(Core.Settings.rays)
 	local k = Core.Settings.keys
 	UI.L.keys.Text = string.format(
 		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
@@ -899,6 +987,13 @@ function UI.build()
 	UI.refresh()
 end
 
+-- Write a label only when its text changed (avoids needless GUI updates every second).
+local function setText(obj, text)
+	if obj.Text ~= text then
+		obj.Text = text
+	end
+end
+
 -- Live numbers. Called about once a second by the main loop.
 function UI.refresh()
 	if not UI.screen or not UI.L.mode then
@@ -914,22 +1009,26 @@ function UI.refresh()
 	end
 
 	local mode = Clone.active and "clone" or AI.mode
-	L.mode.Text = (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or "")
+	setText(L.mode, (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or ""))
 	L.mode.TextColor3 = modeColor(mode, active)
-	L.goal.Text = string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
-	L.stats.Text = string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0)
-	L.perf.Text = string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB())
+	L.goal.Text = Core.thinking() and string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
+		or "Thinking off: no goal choices"
+	local tr = Brain.training(pl)
+	local mins = math.floor(tr.secs / 60)
+	setText(L.train, string.format("🎓 Trained %dm %02ds over %d session(s). %s", mins, math.floor(tr.secs) % 60, tr.sessions, tr.msg))
+	setText(L.stats, string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0))
+	setText(L.perf, string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB()))
 
 	setBar("tok", T.cur / T.max * 100, string.format("%d/%d", math.floor(T.cur), T.max))
 	setBar("move", pl.conf.move)
 	setBar("ui", pl.conf.ui)
 	setBar("seq", pl.conf.seq)
 
-	B.observer.Text = Observer.active and "⏹ Stop observing" or "👁 Observe"
-	B.ghost.Text = AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay"
-	B.clone.Text = Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)"
-	B.lend.Text = AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend"
-	B.pause.Text = AI.paused and "▶ Resume" or "⏸ Pause"
+	setText(B.observer, Observer.active and "⏹ Stop observing" or "👁 Observe")
+	setText(B.ghost, AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay")
+	setText(B.clone, Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)")
+	setText(B.lend, AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend")
+	setText(B.pause, AI.paused and "▶ Resume" or "⏸ Pause")
 	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
 	end
