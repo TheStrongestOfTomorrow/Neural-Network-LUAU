@@ -110,11 +110,15 @@ game or a real executor. Only the user's testing can do that.
    store sessions in chunk files and rewrite only the chunks that changed. Measure with
    `tools/bench.py` ("brain save, changed") before and after. Note: the bench's JSON goes through
    a Python bridge, so absolute numbers are high; compare relative changes only.
-3. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
+3. **Enemy learning and a toggle (requested, not started; user is testing the current build first):** the brain
+   should learn enemies (their behavior, reach, damage) and the player can switch this on or off. Without a
+   player, NPC, or enemy in front of the character it does nothing, so the toggle is a real on/off, not a
+   default. Do not start until the user says so.
+4. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
    high learned approach speed is close, instead of only swinging. Needs a test.
-4. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
+5. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
    and report what breaks. Fix what they report, then update ROADMAP.
-5. **Timers (open):** learn parts that change on a schedule without being touched.\n6. **Parts that move on their own:** platform learning samples touched parts only. Extend it
+6. **Timers (open):** learn parts that change on a schedule without being touched.\n6. **Parts that move on their own:** platform learning samples touched parts only. Extend it
    to parts near the player that the brain has seen before.
 7. Phase 3 and later items in ROADMAP.md (usability, repo hygiene).
 
@@ -154,6 +158,11 @@ Append one entry per session. Newest last.
   same planner runs everywhere and can be tested offline. Clones explore below the confidence
   gate now; Ghost and Lend stay gated.
   Next agent: start at "Next tasks" item 1.
+
+- **Session: enemy learning request (not started).** User is testing the hazard build first. Requested:
+  enemy learning that the player can toggle on and off. It only acts when an enemy or NPC is in front of the
+  character. Recorded as Next task 3. No code changed this session.
+  Next agent: wait for the user's test report before starting it.
 
 ## Research log
 
