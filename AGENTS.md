@@ -56,7 +56,30 @@ game or a real executor. Only the user's testing can do that.
 
 ## Current state
 
-- Branch `arena/3260e0b1-neural-network-luau`, PR #6 open against `main` (not merged).
+- Branch `arena/553ba54a-neural-network-luau` (from `main` at `3d53d30`). PR #6 is merged into `main`.
+- This session: route markers, raycast pathfinding, clone count, per-clone behavior (see below).
+  - `src/modules/route.lua` (new): route markers (`Route.mark`: one button, start then goal, then
+    clear, saved per place in `pl.route`). A* pathfinder on a grid of 4-stud cells; walkability
+    from `Route.worldEnv` (raycasts: floor under a cell, walls at knee and body height, jump arc
+    for climbs up to 7 studs, flat leaps up to 9 studs, drops up to 12). Resumable search with a
+    per-frame budget; 1500-expansion cap; arrival within one cell, exact goal appended.
+  - `src/modules/clone.lua`: several clones at once (`Core.Settings.clones`, 1-8, capped by tier:
+    8/8/4/2/1 for tiers 1-5). Each slot has a behavior (`explore`, `reach`, `cautious`). One
+    planner budget (`PLAN_EXPANSIONS = 4`) shared round-robin. Removed `PathfindingService`.
+    Spawns at the marked start, spread 2.5 studs apart. Low confidence explores instead of refusing.
+  - `src/modules/ui.lua`: 📍 route button (Home), clone count box with +/- (Settings), one
+    behavior button per clone in use (tap cycles explore, reach, cautious).
+  - `src/modules/core.lua` / `brain.lua`: `clones`, `cloneBehaviors` settings (saved and loaded);
+    `pl.route` per place.
+  - Tests: `tests/runtime/route_scenarios.lua` (53 checks: planner on grids, raycast
+    planner with a fake wall, marker presses and save round-trip, clone spawn, reach arrival,
+    behavior changes, caps, settings round-trip, UI rows built). 13 test groups pass.
+  - Stub changes: `CFrame.new(Vector3)` accepted; `Humanoid:MoveTo` and `PivotTo` teleport the
+    root (a logic stand-in, not physics). Found and fixed while testing: the arrival radius
+    (2.5 studs) was smaller than the cell-center offset (2.83 studs to the goal), so searches
+    never arrived.
+  - Not verified: real walking, jumps, walls, and moving platforms in a live game. The planner
+    cannot see kill bricks, timed or moving obstacles, locked doors, or doors that open.
 - Latest batch (this session): brain save skips unchanged brains (`Brain.touch`, `Brain.rev`,
   forced writes on switch/unload/"Save now", 5-minute safety save); per-session summary cache;
   training level and warnings (`Brain.training`: short under 2 min, learning under 10 min,
@@ -78,18 +101,22 @@ game or a real executor. Only the user's testing can do that.
 
 ## Next tasks (in order)
 
-1. **Changed brain saves still cost the same** (about 16 ms at 10 sessions, 78 ms at 50 sessions
+1. **Live test of routes and clones** on a real game: mark start and goal, run Reach goal with
+   2 to 4 clones, and report what blocks them (jump height, gaps, moving parts, doors). Tune
+   `Route.JUMP_UP`, `Route.JUMP_RANGE`, and the clone speed from what is seen. Also check the
+   cost of the raycast search on a phone (expansions per frame, `PLAN_EXPANSIONS`).
+2. **Changed brain saves still cost the same** (about 16 ms at 10 sessions, 78 ms at 50 sessions
    of 200 actions in the Lua runtime, same as before). Only unchanged saves got cheaper. Next:
    store sessions in chunk files and rewrite only the chunks that changed. Measure with
    `tools/bench.py` ("brain save, changed") before and after. Note: the bench's JSON goes through
    a Python bridge, so absolute numbers are high; compare relative changes only.
-2. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
+3. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
    high learned approach speed is close, instead of only swinging. Needs a test.
-3. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
+4. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
    and report what breaks. Fix what they report, then update ROADMAP.
-4. **Parts that move on their own:** platform learning samples touched parts only. Extend it
+5. **Timers (open):** learn parts that change on a schedule without being touched.\n6. **Parts that move on their own:** platform learning samples touched parts only. Extend it
    to parts near the player that the brain has seen before.
-5. Phase 3 and later items in ROADMAP.md (usability, repo hygiene).
+7. Phase 3 and later items in ROADMAP.md (usability, repo hygiene).
 
 ## Handoff log
 
@@ -112,6 +139,20 @@ Append one entry per session. Newest last.
   `DescendantAdded/Removing` firing through `__fireDescendant`. Not verified: live game, real
   executor, the text box on a phone. Known limit: the training warning thresholds (2 and 10 min)
   are judgment calls, not measured against real play.
+  Next agent: start at "Next tasks" item 1.
+
+- **Session: route markers, raycast pathfinding, clone count and behaviors.**
+  Branch `arena/553ba54a-neural-network-luau` from `main` at `3d53d30` (PR #6 was merged).
+  Work: see "Current state". Verified: `python -m unittest discover -s tests` (13 groups, new
+  `route_scenarios.lua`), `tools/bundle.py` and `verify_loadstring.py` pass. Not verified: a live
+  game or executor. The runtime tests use stubs that teleport characters, so walking, jumps,
+  and physics are not proven.
+  Roblox API used: `workspace:Raycast`, `RaycastParams` (Exclude filter), `Humanoid:MoveTo`,
+  `Humanoid.Jump`, `Model:PivotTo`. Not re-checked against the docs in this session (no web
+  search done); check them first if something breaks in a live game.
+  Decision: `PathfindingService` removed from clones in favor of the raycast planner, so the
+  same planner runs everywhere and can be tested offline. Clones explore below the confidence
+  gate now; Ghost and Lend stay gated.
   Next agent: start at "Next tasks" item 1.
 
 ## Research log

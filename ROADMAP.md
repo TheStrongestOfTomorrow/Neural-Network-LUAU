@@ -59,6 +59,11 @@ Update it when a phase finishes.
 - ✅ Learn cooldowns from the gap between effective uses; replay skips a use still cooling down.
 - ✅ Learn enemy behavior: approach and retreat profile, and the engagement range the enemy hurts from. Swing reach follows that range.
 - 🟡 Platforms, cooldowns, and enemy behavior verified by runtime tests only.
+- ✅ Route markers: one 📍 button. First press sets the start where you stand, the second sets the goal, a third clears. Saved per brain and per place.
+- ✅ Raycast pathfinding for clones: A* over a grid, walkability by raycasts (floor under a cell, walls between cells, jumps over one-cell gaps and up ledges). Search runs a few expansions per frame, shared by all clones, with a 1500-expansion cap.
+- ✅ Curious clone count: typed 1 to 8, capped by device tier (8 high, 4 mid, 2 low, 1 lowest).
+- ✅ Per-clone behavior: Explore (unvisited and well-spaced map cells), Reach goal (raycast route to the marked goal, stops on arrival), Cautious (only ground walked at least twice).
+- 🟡 Route, clone count, and behaviors verified by runtime tests only. The test stubs teleport characters for logic checks, so real walking, jumps, and moving platforms are not yet proven in a live game.
 - ⬜ Learn timers (parts that change on a schedule without being touched).
 - ⬜ Enemy avoidance from the learned profile (step back instead of only swinging).
 

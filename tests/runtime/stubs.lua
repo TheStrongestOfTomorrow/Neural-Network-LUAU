@@ -31,6 +31,9 @@ CF.__mul = function(a, b) -- a CFrame times anything keeps the left side's posit
 	return setmetatable({ Position = a.Position, LookVector = a.LookVector, X = a.X, Y = a.Y, Z = a.Z }, CF)
 end
 CFrame = { new = function(x, y, z)
+	if type(x) == "table" then -- CFrame.new(Vector3)
+		x, y, z = x.X, x.Y, x.Z
+	end
 	return setmetatable({ X=x or 0, Y=y or 0, Z=z or 0, Position = Vector3.new(x or 0, y or 0, z or 0), LookVector = Vector3.new(0, 0, -1) }, CF)
 end,
 	Angles = function() return {} end }
@@ -68,6 +71,25 @@ Inst.__index = function(t, k)
 		-- A part's CFrame: a position and a look direction (facing +Z).
 		local pos = props.Position or Vector3.zero
 		return { Position = pos, LookVector = Vector3.new(0, 0, -1), X = pos.X, Y = pos.Y, Z = pos.Z }
+	end
+	if k == "PivotTo" then
+		-- Moves a model's root part (logic stand-in for the real pivot).
+		return function(self, cf)
+			for _, c in ipairs(rawget(self, "_children")) do
+				if c.Name == "HumanoidRootPart" then c.Position = cf.Position end
+			end
+		end
+	end
+	if k == "MoveTo" then
+		-- Default humanoid MoveTo teleports the character's root (logic stand-in, not physics).
+		return function(self, pos)
+			local model = rawget(self, "_parent")
+			if model then
+				for _, c in ipairs(rawget(model, "_children")) do
+					if c.Name == "HumanoidRootPart" then c.Position = pos end
+				end
+			end
+		end
 	end
 	if k == "Clone" then
 		-- Deep copy of properties and children (enough for the clone tests).
