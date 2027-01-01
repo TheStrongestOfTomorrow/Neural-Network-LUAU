@@ -41,7 +41,7 @@ Optimize.EXPERTS = {
 	movement = { move = true, sprint = true, jump = true },
 	interact = { ui_click = true, touch = true },
 	explore = { curious_move = true, crowd_move = true },
-	combat = { attack = true, hurt = true },
+	combat = { attack = true, hurt = true, foe = true },
 }
 
 -- Which expert a goal asks for.

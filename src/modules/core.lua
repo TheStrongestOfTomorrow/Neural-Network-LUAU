@@ -407,31 +407,64 @@ function Core.findWorld(path)
 	return cur
 end
 
--- The nearest living NPC-style enemy within maxDist: a Model with a Humanoid
--- and a root part, not our character, and not another player's character.
--- Returns distance, model, humanoid, root part; or nil.
-function Core.nearestEnemy(maxDist)
-	local me, myHrp = Core.char()
-	if not myHrp then
-		return nil
+-- Enemies: a Model with a Humanoid and a root part, not our character and not
+-- another player's character. The list is cached: rebuilt at most every
+-- FOE_REFRESH seconds, or sooner when the world changes (DescendantAdded/Removing).
+-- Scanning GetDescendants every frame is the slow pattern this avoids.
+local FOE_REFRESH = 0.5
+Core.foeCache = { list = {}, at = -math.huge }
+Core.foesDirty = true
+
+local function refreshFoes()
+	local now = os.clock()
+	if not Core.foesDirty and now - Core.foeCache.at < FOE_REFRESH then
+		return Core.foeCache.list
 	end
+	local me = Core.LocalPlayer.Character
 	local players = {}
 	for _, pl in ipairs(Core.Players:GetPlayers()) do
 		if pl.Character then
 			players[pl.Character] = true
 		end
 	end
-	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	local list = {}
 	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("Humanoid") and d.Health > 0 then
+		if d:IsA("Humanoid") then
 			local m = d.Parent
 			if m and m ~= me and not players[m] then
-				local hrp = m:FindFirstChild("HumanoidRootPart")
-				if hrp then
-					local dist = (hrp.Position - myHrp.Position).Magnitude
-					if dist <= maxDist and (bestD == nil or dist < bestD) then
-						bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
-					end
+				table.insert(list, d)
+			end
+		end
+	end
+	Core.foeCache = { list = list, at = now }
+	Core.foesDirty = false
+	return list
+end
+
+pcall(function()
+	workspace.DescendantAdded:Connect(function()
+		Core.foesDirty = true
+	end)
+	workspace.DescendantRemoving:Connect(function()
+		Core.foesDirty = true
+	end)
+end)
+
+-- The nearest living enemy within maxDist. Returns distance, model, humanoid, root part.
+function Core.nearestEnemy(maxDist)
+	local _, myHrp = Core.char()
+	if not myHrp then
+		return nil
+	end
+	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	for _, d in ipairs(refreshFoes()) do
+		if d.Health > 0 then
+			local m = d.Parent
+			local hrp = m and m:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local dist = (hrp.Position - myHrp.Position).Magnitude
+				if dist <= maxDist and (bestD == nil or dist < bestD) then
+					bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
 				end
 			end
 		end

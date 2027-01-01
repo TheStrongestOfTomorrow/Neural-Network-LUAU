@@ -138,6 +138,9 @@ local function newData()
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
 		tune = copyTune(),
+		cooldowns = {}, -- key -> seconds between successful uses
+		platforms = {}, -- world path -> learned speed and direction
+		foes = {}, -- enemy name -> learned behavior
 		updated = os.time(),
 	}
 end
@@ -149,6 +152,9 @@ local function normalize(d)
 	d.mental = d.mental or {}
 	d.macros = d.macros or {}
 	d.known = d.known or {}
+	d.cooldowns = d.cooldowns or {}
+	d.platforms = d.platforms or {}
+	d.foes = d.foes or {}
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0
@@ -1457,31 +1463,64 @@ function Core.findWorld(path)
 	return cur
 end
 
--- The nearest living NPC-style enemy within maxDist: a Model with a Humanoid
--- and a root part, not our character, and not another player's character.
--- Returns distance, model, humanoid, root part; or nil.
-function Core.nearestEnemy(maxDist)
-	local me, myHrp = Core.char()
-	if not myHrp then
-		return nil
+-- Enemies: a Model with a Humanoid and a root part, not our character and not
+-- another player's character. The list is cached: rebuilt at most every
+-- FOE_REFRESH seconds, or sooner when the world changes (DescendantAdded/Removing).
+-- Scanning GetDescendants every frame is the slow pattern this avoids.
+local FOE_REFRESH = 0.5
+Core.foeCache = { list = {}, at = -math.huge }
+Core.foesDirty = true
+
+local function refreshFoes()
+	local now = os.clock()
+	if not Core.foesDirty and now - Core.foeCache.at < FOE_REFRESH then
+		return Core.foeCache.list
 	end
+	local me = Core.LocalPlayer.Character
 	local players = {}
 	for _, pl in ipairs(Core.Players:GetPlayers()) do
 		if pl.Character then
 			players[pl.Character] = true
 		end
 	end
-	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	local list = {}
 	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("Humanoid") and d.Health > 0 then
+		if d:IsA("Humanoid") then
 			local m = d.Parent
 			if m and m ~= me and not players[m] then
-				local hrp = m:FindFirstChild("HumanoidRootPart")
-				if hrp then
-					local dist = (hrp.Position - myHrp.Position).Magnitude
-					if dist <= maxDist and (bestD == nil or dist < bestD) then
-						bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
-					end
+				table.insert(list, d)
+			end
+		end
+	end
+	Core.foeCache = { list = list, at = now }
+	Core.foesDirty = false
+	return list
+end
+
+pcall(function()
+	workspace.DescendantAdded:Connect(function()
+		Core.foesDirty = true
+	end)
+	workspace.DescendantRemoving:Connect(function()
+		Core.foesDirty = true
+	end)
+end)
+
+-- The nearest living enemy within maxDist. Returns distance, model, humanoid, root part.
+function Core.nearestEnemy(maxDist)
+	local _, myHrp = Core.char()
+	if not myHrp then
+		return nil
+	end
+	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	for _, d in ipairs(refreshFoes()) do
+		if d.Health > 0 then
+			local m = d.Parent
+			local hrp = m and m:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local dist = (hrp.Position - myHrp.Position).Magnitude
+				if dist <= maxDist and (bestD == nil or dist < bestD) then
+					bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
 				end
 			end
 		end
@@ -1507,6 +1546,20 @@ local Optimize = __require("modules/optimize")
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
 local MIN_CONF = 25
+local LEAD = 0.6 -- seconds ahead to aim when walking to a moving platform
+local SWING_MIN = 8 -- studs: default swing reach
+local SWING_MAX = 20 -- studs: how far we look for an enemy to swing at
+
+-- The cooldown key of an action, matching the keys Observer learns cooldowns under.
+local function cooldownKey(a)
+	if a.type == "attack" then
+		return "tool:" .. ((a.data and a.data.tool) or "")
+	end
+	if a.type == "ui_click" and a.data then
+		return "ui:" .. (a.data.path or "")
+	end
+	return nil
+end
 
 local function apply(a)
 	if a.type == "hurt" then
@@ -1524,11 +1577,13 @@ local function apply(a)
 		if not tool then
 			return
 		end
-		local dist, _, _, enemyHrp = Core.nearestEnemy(15)
+		local dist, model, _, enemyHrp = Core.nearestEnemy(SWING_MAX)
+		local prof = model and Core.Brain.data.foes[model.Name]
+		local reach = math.max(SWING_MIN, prof and prof.range or 0)
 		if hum and enemyHrp then
 			hum:MoveTo(enemyHrp.Position)
 		end
-		if dist and dist <= 8 then -- only swing when an enemy is in reach
+		if dist and dist <= reach then -- only swing when an enemy is in reach
 			pcall(function()
 				tool:Activate()
 			end)
@@ -1567,6 +1622,11 @@ local function apply(a)
 		-- Walk to the part (or where it was) so the game's own Touched event fires.
 		local part = Core.findWorld(a.data.path)
 		local target = (part and part.Position) or Vector3.new(a.data.x, a.data.y, a.data.z)
+		local plat = part and Core.Brain.data.platforms[a.data.path]
+		if plat and plat.speed >= 0.5 then
+			-- A learned platform keeps moving: aim where it will be when we arrive.
+			target = target + Vector3.new(plat.dir.x, plat.dir.y, plat.dir.z) * (plat.speed * LEAD)
+		end
 		hum:MoveTo(target)
 		return
 	end
@@ -1613,7 +1673,7 @@ function G.start(mode)
 			return false
 		end
 	end
-	G.replay = { sess = sess, idx = 1, clock = 0 }
+	G.replay = { sess = sess, idx = 1, clock = 0, last = {} }
 	AI.mode = mode
 	Core.toast(mode == "ghost" and "👻 Ghost replay ON" or "🤖 Lend ON (F to reclaim)")
 	return true
@@ -1663,7 +1723,16 @@ function G.tick(dt)
 	end
 	R.clock += dt
 	while R.idx <= n and acts[R.idx].t <= R.clock do
-		apply(acts[R.idx])
+		local a = acts[R.idx]
+		local key = cooldownKey(a)
+		local cd = key and Core.Brain.data.cooldowns[key]
+		local last = R.last and key and R.last[key]
+		if not (cd and last and R.clock - last < cd) then
+			apply(a)
+			if key and R.last then
+				R.last[key] = R.clock
+			end
+		end
 		R.idx += 1
 	end
 	if R.idx > n then
@@ -1690,7 +1759,7 @@ local Brain = __require("modules/brain")
 local Insight = { urgency = 0, goal = "explore", anomalies = {}, prev = nil }
 
 local WINDOW = 15
-local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", touch = "interact", jump = "combat", attack = "combat", hurt = "escape" }
+local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", touch = "interact", jump = "combat", attack = "combat", hurt = "escape", foe = "combat" }
 
 -- Called once per observed action (single funnel from the observer).
 function Insight.onAction(act)
@@ -1815,9 +1884,21 @@ local EFFECT_WINDOW = 0.6 -- seconds after a press to watch what it changed
 local LIST_CAP = 8 -- max entries kept per effect list
 local TOUCH_COOLDOWN = 1.5 -- seconds before the same part is learned again
 local ENEMY_RANGE = 12 -- studs: how far an enemy counts as 'near' when attacking or hurt
+local FOE_SCAN = 1.0 -- seconds between enemy behavior scans (scanning every frame is slow)
+local STILL = 0.5 -- studs/s: closing or leaving slower than this counts as idle
+local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
+local MAX_TRACK = 8 -- moving parts sampled at once
+local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
+local COOLDOWN_MIN = 0.2 -- gaps shorter than this between effective uses are not cooldowns
 
 -- Weak keys: a part that is destroyed does not stay in memory here.
 Observer.lastTouch = setmetatable({}, { __mode = "k" })
+-- Touched parts sampled over time to learn their speed. part -> { last = Vector3 }
+Observer.tracks = setmetatable({}, { __mode = "k" })
+Observer.lastHit = {} -- effect key -> time of the last effective use
+Observer.foeAcc = 0
+Observer.foePrev = nil -- { model, dist } from the previous enemy scan
+Observer.foeState = nil
 
 function Observer.start()
 	if Observer.active then
@@ -1929,7 +2010,7 @@ local function partState(part)
 	}
 end
 
-local function watch(entry, replace, part)
+local function watch(entry, replace, part, key)
 	if Observer.pending and not replace then
 		return
 	end
@@ -1942,7 +2023,14 @@ local function watch(entry, replace, part)
 		t0 = os.clock(),
 		part = part,
 		partBefore = partState(part),
+		key = key,
 	}
+end
+
+-- Did an effect change anything at all? Used to decide if a use "worked".
+local function hasChange(e)
+	return #e.opened + #e.closed + #e.changed + #e.remotes + #e.stats > 0
+		or e.moved > 0 or e.health ~= nil or e.enemyHealth ~= nil or e.part ~= nil or e.killed == true
 end
 
 function Observer.disconnect(conn)
@@ -1999,7 +2087,7 @@ function Observer.onAttack(tool)
 	end
 	local entry = Observer.record("attack", nil, data)
 	if entry then
-		watch(entry, true, nil)
+		watch(entry, true, nil, "tool:" .. (tool and tool.Name or ""))
 		Observer.pending.enemy = enemyHum
 		Observer.pending.enemyBefore = enemyHum and enemyHum.Health or nil
 	end
@@ -2010,8 +2098,115 @@ function Observer.onHurt(dmg)
 	if not Observer.sess then
 		return
 	end
-	local dist = Core.nearestEnemy(ENEMY_RANGE)
-	Observer.record("hurt", nil, { dmg = math.floor(dmg + 0.5), near = dist and math.floor(dist + 0.5) or -1 })
+	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	if model and dist then
+		local f = Observer.foeProfile(model.Name)
+		f.range = math.max(f.range, dist)
+	end
+	Observer.record("hurt", nil, {
+		dmg = math.floor(dmg + 0.5),
+		near = dist and math.floor(dist + 0.5) or -1,
+		foe = model and model.Name or "",
+	})
+end
+
+-- ===== Moving parts ==========================================================
+-- Speed comes from position samples over time (AssemblyLinearVelocity is not
+-- reliable for anchored parts that a script moves).
+
+function Observer.track(part)
+	if Observer.tracks[part] then
+		return
+	end
+	local n = 0
+	for _ in pairs(Observer.tracks) do
+		n += 1
+	end
+	if n < MAX_TRACK then
+		Observer.tracks[part] = { last = part.Position }
+	end
+end
+
+function Observer.samplePlatforms(step)
+	if step <= 0 then
+		return
+	end
+	for part, tr in pairs(Observer.tracks) do
+		if part.Parent == nil then
+			Observer.tracks[part] = nil
+		else
+			local now = part.Position
+			local d = now - tr.last
+			tr.last = now
+			Observer.learnPlatform(Core.worldPath(part), d, d.Magnitude / step)
+		end
+	end
+end
+
+-- Keep a platform's speed (EMA) and direction. Parts that never move are not stored.
+function Observer.learnPlatform(key, d, speed)
+	local plats = Core.Brain.data.platforms
+	local p = plats[key]
+	if not p then
+		if speed < STILL then
+			return
+		end
+		p = { speed = speed, dir = { x = 0, y = 0, z = 0 }, n = 0 }
+		plats[key] = p
+	else
+		p.speed = p.speed * (1 - LEARN_ALPHA) + speed * LEARN_ALPHA
+	end
+	if speed >= STILL then
+		local m = d.Magnitude
+		p.dir = { x = d.X / m, y = d.Y / m, z = d.Z / m }
+	end
+	p.n += 1
+end
+
+-- ===== Enemy behavior ========================================================
+-- Every FOE_SCAN seconds: is the nearest enemy approaching, retreating, or idle?
+-- Transitions are recorded as "foe" actions; each enemy's profile is kept by name.
+
+function Observer.foeProfile(name)
+	local foes = Core.Brain.data.foes
+	local f = foes[name]
+	if not f then
+		f = { approach = 0, retreat = 0, range = 0, n = 0 }
+		foes[name] = f
+	end
+	return f
+end
+
+function Observer.scanFoes(step)
+	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	local prev = Observer.foePrev
+	Observer.foePrev = nil
+	if not model or not dist then
+		Observer.foeState = nil
+		return
+	end
+	Observer.foePrev = { model = model, dist = dist }
+	if not prev or prev.model ~= model then
+		return
+	end
+	local rate = (prev.dist - dist) / step -- studs per second, positive = closing in
+	local f = Observer.foeProfile(model.Name)
+	if rate > 0 then
+		f.approach = f.approach * (1 - LEARN_ALPHA) + rate * LEARN_ALPHA
+	else
+		f.retreat = f.retreat * (1 - LEARN_ALPHA) + (-rate) * LEARN_ALPHA
+	end
+	f.n += 1
+	local state = "idle"
+	if rate > STILL then
+		state = "approach"
+	elseif rate < -STILL then
+		state = "retreat"
+	end
+	if state ~= Observer.foeState and Observer.sess then
+		Observer.record("foe", nil, { name = model.Name, state = state, dist = math.floor(dist + 0.5) })
+	end
+	Observer.foeState = state
 end
 
 -- The character touched a world part. Its own parts and terrain are not learned.
@@ -2040,6 +2235,7 @@ function Observer.onTouch(other)
 		return
 	end
 	Observer.lastTouch[other] = now
+	Observer.track(other)
 	local entry = Observer.record("touch", nil, {
 		path = Core.worldPath(other),
 		name = other.Name,
@@ -2058,9 +2254,10 @@ function Observer.recordPress(btn)
 	if not Observer.sess then
 		return
 	end
-	local entry = Observer.record("ui_click", nil, { path = Core.instPath(btn), text = btn.Text or "" })
+	local path = Core.instPath(btn)
+	local entry = Observer.record("ui_click", nil, { path = path, text = btn.Text or "" })
 	if entry then
-		watch(entry, true)
+		watch(entry, true, nil, "ui:" .. path)
 	end
 end
 
@@ -2161,6 +2358,16 @@ function Observer.finishEffect()
 			effect.killed = true
 		end
 	end
+	if p.key and hasChange(effect) then
+		local now = os.clock()
+		local last = Observer.lastHit[p.key]
+		local cds = Core.Brain.data and Core.Brain.data.cooldowns
+		if last and cds and now - last >= COOLDOWN_MIN then
+			local gap = now - last
+			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
+		end
+		Observer.lastHit[p.key] = now
+	end
 	p.act.data.effect = effect
 end
 
@@ -2175,7 +2382,14 @@ function Observer.tick(dt)
 	if Observer.acc < SAMPLE then
 		return
 	end
+	local step = Observer.acc
 	Observer.acc = 0
+	Observer.samplePlatforms(step)
+	Observer.foeAcc += step
+	if Observer.foeAcc >= FOE_SCAN then
+		Observer.scanFoes(Observer.foeAcc)
+		Observer.foeAcc = 0
+	end
 	local _, hrp, hum = Core.char()
 	if not hrp then
 		return
@@ -2252,7 +2466,7 @@ Optimize.EXPERTS = {
 	movement = { move = true, sprint = true, jump = true },
 	interact = { ui_click = true, touch = true },
 	explore = { curious_move = true, crowd_move = true },
-	combat = { attack = true, hurt = true },
+	combat = { attack = true, hurt = true, foe = true },
 }
 
 -- Which expert a goal asks for.

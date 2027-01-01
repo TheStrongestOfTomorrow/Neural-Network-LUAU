@@ -19,9 +19,21 @@ local EFFECT_WINDOW = 0.6 -- seconds after a press to watch what it changed
 local LIST_CAP = 8 -- max entries kept per effect list
 local TOUCH_COOLDOWN = 1.5 -- seconds before the same part is learned again
 local ENEMY_RANGE = 12 -- studs: how far an enemy counts as 'near' when attacking or hurt
+local FOE_SCAN = 1.0 -- seconds between enemy behavior scans (scanning every frame is slow)
+local STILL = 0.5 -- studs/s: closing or leaving slower than this counts as idle
+local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
+local MAX_TRACK = 8 -- moving parts sampled at once
+local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
+local COOLDOWN_MIN = 0.2 -- gaps shorter than this between effective uses are not cooldowns
 
 -- Weak keys: a part that is destroyed does not stay in memory here.
 Observer.lastTouch = setmetatable({}, { __mode = "k" })
+-- Touched parts sampled over time to learn their speed. part -> { last = Vector3 }
+Observer.tracks = setmetatable({}, { __mode = "k" })
+Observer.lastHit = {} -- effect key -> time of the last effective use
+Observer.foeAcc = 0
+Observer.foePrev = nil -- { model, dist } from the previous enemy scan
+Observer.foeState = nil
 
 function Observer.start()
 	if Observer.active then
@@ -133,7 +145,7 @@ local function partState(part)
 	}
 end
 
-local function watch(entry, replace, part)
+local function watch(entry, replace, part, key)
 	if Observer.pending and not replace then
 		return
 	end
@@ -146,7 +158,14 @@ local function watch(entry, replace, part)
 		t0 = os.clock(),
 		part = part,
 		partBefore = partState(part),
+		key = key,
 	}
+end
+
+-- Did an effect change anything at all? Used to decide if a use "worked".
+local function hasChange(e)
+	return #e.opened + #e.closed + #e.changed + #e.remotes + #e.stats > 0
+		or e.moved > 0 or e.health ~= nil or e.enemyHealth ~= nil or e.part ~= nil or e.killed == true
 end
 
 function Observer.disconnect(conn)
@@ -203,7 +222,7 @@ function Observer.onAttack(tool)
 	end
 	local entry = Observer.record("attack", nil, data)
 	if entry then
-		watch(entry, true, nil)
+		watch(entry, true, nil, "tool:" .. (tool and tool.Name or ""))
 		Observer.pending.enemy = enemyHum
 		Observer.pending.enemyBefore = enemyHum and enemyHum.Health or nil
 	end
@@ -214,8 +233,115 @@ function Observer.onHurt(dmg)
 	if not Observer.sess then
 		return
 	end
-	local dist = Core.nearestEnemy(ENEMY_RANGE)
-	Observer.record("hurt", nil, { dmg = math.floor(dmg + 0.5), near = dist and math.floor(dist + 0.5) or -1 })
+	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	if model and dist then
+		local f = Observer.foeProfile(model.Name)
+		f.range = math.max(f.range, dist)
+	end
+	Observer.record("hurt", nil, {
+		dmg = math.floor(dmg + 0.5),
+		near = dist and math.floor(dist + 0.5) or -1,
+		foe = model and model.Name or "",
+	})
+end
+
+-- ===== Moving parts ==========================================================
+-- Speed comes from position samples over time (AssemblyLinearVelocity is not
+-- reliable for anchored parts that a script moves).
+
+function Observer.track(part)
+	if Observer.tracks[part] then
+		return
+	end
+	local n = 0
+	for _ in pairs(Observer.tracks) do
+		n += 1
+	end
+	if n < MAX_TRACK then
+		Observer.tracks[part] = { last = part.Position }
+	end
+end
+
+function Observer.samplePlatforms(step)
+	if step <= 0 then
+		return
+	end
+	for part, tr in pairs(Observer.tracks) do
+		if part.Parent == nil then
+			Observer.tracks[part] = nil
+		else
+			local now = part.Position
+			local d = now - tr.last
+			tr.last = now
+			Observer.learnPlatform(Core.worldPath(part), d, d.Magnitude / step)
+		end
+	end
+end
+
+-- Keep a platform's speed (EMA) and direction. Parts that never move are not stored.
+function Observer.learnPlatform(key, d, speed)
+	local plats = Core.Brain.data.platforms
+	local p = plats[key]
+	if not p then
+		if speed < STILL then
+			return
+		end
+		p = { speed = speed, dir = { x = 0, y = 0, z = 0 }, n = 0 }
+		plats[key] = p
+	else
+		p.speed = p.speed * (1 - LEARN_ALPHA) + speed * LEARN_ALPHA
+	end
+	if speed >= STILL then
+		local m = d.Magnitude
+		p.dir = { x = d.X / m, y = d.Y / m, z = d.Z / m }
+	end
+	p.n += 1
+end
+
+-- ===== Enemy behavior ========================================================
+-- Every FOE_SCAN seconds: is the nearest enemy approaching, retreating, or idle?
+-- Transitions are recorded as "foe" actions; each enemy's profile is kept by name.
+
+function Observer.foeProfile(name)
+	local foes = Core.Brain.data.foes
+	local f = foes[name]
+	if not f then
+		f = { approach = 0, retreat = 0, range = 0, n = 0 }
+		foes[name] = f
+	end
+	return f
+end
+
+function Observer.scanFoes(step)
+	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	local prev = Observer.foePrev
+	Observer.foePrev = nil
+	if not model or not dist then
+		Observer.foeState = nil
+		return
+	end
+	Observer.foePrev = { model = model, dist = dist }
+	if not prev or prev.model ~= model then
+		return
+	end
+	local rate = (prev.dist - dist) / step -- studs per second, positive = closing in
+	local f = Observer.foeProfile(model.Name)
+	if rate > 0 then
+		f.approach = f.approach * (1 - LEARN_ALPHA) + rate * LEARN_ALPHA
+	else
+		f.retreat = f.retreat * (1 - LEARN_ALPHA) + (-rate) * LEARN_ALPHA
+	end
+	f.n += 1
+	local state = "idle"
+	if rate > STILL then
+		state = "approach"
+	elseif rate < -STILL then
+		state = "retreat"
+	end
+	if state ~= Observer.foeState and Observer.sess then
+		Observer.record("foe", nil, { name = model.Name, state = state, dist = math.floor(dist + 0.5) })
+	end
+	Observer.foeState = state
 end
 
 -- The character touched a world part. Its own parts and terrain are not learned.
@@ -244,6 +370,7 @@ function Observer.onTouch(other)
 		return
 	end
 	Observer.lastTouch[other] = now
+	Observer.track(other)
 	local entry = Observer.record("touch", nil, {
 		path = Core.worldPath(other),
 		name = other.Name,
@@ -262,9 +389,10 @@ function Observer.recordPress(btn)
 	if not Observer.sess then
 		return
 	end
-	local entry = Observer.record("ui_click", nil, { path = Core.instPath(btn), text = btn.Text or "" })
+	local path = Core.instPath(btn)
+	local entry = Observer.record("ui_click", nil, { path = path, text = btn.Text or "" })
 	if entry then
-		watch(entry, true)
+		watch(entry, true, nil, "ui:" .. path)
 	end
 end
 
@@ -365,6 +493,16 @@ function Observer.finishEffect()
 			effect.killed = true
 		end
 	end
+	if p.key and hasChange(effect) then
+		local now = os.clock()
+		local last = Observer.lastHit[p.key]
+		local cds = Core.Brain.data and Core.Brain.data.cooldowns
+		if last and cds and now - last >= COOLDOWN_MIN then
+			local gap = now - last
+			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
+		end
+		Observer.lastHit[p.key] = now
+	end
 	p.act.data.effect = effect
 end
 
@@ -379,7 +517,14 @@ function Observer.tick(dt)
 	if Observer.acc < SAMPLE then
 		return
 	end
+	local step = Observer.acc
 	Observer.acc = 0
+	Observer.samplePlatforms(step)
+	Observer.foeAcc += step
+	if Observer.foeAcc >= FOE_SCAN then
+		Observer.scanFoes(Observer.foeAcc)
+		Observer.foeAcc = 0
+	end
 	local _, hrp, hum = Core.char()
 	if not hrp then
 		return

@@ -19,7 +19,7 @@ While observing, the brain records what you do and what it changes. Each action 
 
 Replay presses the same button again by its path, through `firesignal` on its click events, or a real mouse click if `firesignal` is missing. Keys replay through `VirtualInputManager`, but only in lend mode, since they move your real character. Buttons in our own panel and this script's hotkeys are never learned.
 
-Touching world parts is learned too (see below). Not learned yet: parts that change on their own (moving platforms, timers).
+Touching world parts is learned too (see below). Moving platforms are learned from their samples: speed and direction. Replay walks ahead of a moving platform so you arrive where it will be. Not learned yet: timers.
 
 ## Touching world parts
 
@@ -36,7 +36,9 @@ Replay walks the character to the part's current position, or to where it was if
 
 - **Swings:** every swing of your equipped tool is recorded with the nearest enemy (a Model with a Humanoid that is not a player). The effect window records how much that enemy's health dropped and whether it died.
 - **Damage taken:** each health drop is recorded with its size and how near the nearest enemy was. Damage is learned, never replayed.
-- **Replay (lend mode only):** the brain walks to the nearest living enemy within 15 studs, and swings the equipped tool only when one is within 8 studs. Ghost mode never swings, because swings use the real tool.
+- **Replay (lend mode only):** the brain walks to the nearest living enemy within 15 studs, and swings the equipped tool only when one is in reach. Reach is at least 8 studs, and grows to the farthest distance the brain has seen that enemy hurt it from. Ghost mode never swings, because swings use the real tool.
+- **Enemy behavior:** every second the brain checks how each nearby enemy moves. Coming closer or backing off is recorded as a `foe` action, and the approach and retreat speeds are kept per brain.
+- **Cooldowns:** the gap between a tool's effective uses is learned per brain. Replay skips a use that would happen while the tool is still cooling down.
 - Other players' characters are never treated as enemies.
 
 ## Brains

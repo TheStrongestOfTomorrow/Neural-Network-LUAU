@@ -12,6 +12,20 @@ local Optimize = require(script.Parent.optimize)
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
 local MIN_CONF = 25
+local LEAD = 0.6 -- seconds ahead to aim when walking to a moving platform
+local SWING_MIN = 8 -- studs: default swing reach
+local SWING_MAX = 20 -- studs: how far we look for an enemy to swing at
+
+-- The cooldown key of an action, matching the keys Observer learns cooldowns under.
+local function cooldownKey(a)
+	if a.type == "attack" then
+		return "tool:" .. ((a.data and a.data.tool) or "")
+	end
+	if a.type == "ui_click" and a.data then
+		return "ui:" .. (a.data.path or "")
+	end
+	return nil
+end
 
 local function apply(a)
 	if a.type == "hurt" then
@@ -29,11 +43,13 @@ local function apply(a)
 		if not tool then
 			return
 		end
-		local dist, _, _, enemyHrp = Core.nearestEnemy(15)
+		local dist, model, _, enemyHrp = Core.nearestEnemy(SWING_MAX)
+		local prof = model and Core.Brain.data.foes[model.Name]
+		local reach = math.max(SWING_MIN, prof and prof.range or 0)
 		if hum and enemyHrp then
 			hum:MoveTo(enemyHrp.Position)
 		end
-		if dist and dist <= 8 then -- only swing when an enemy is in reach
+		if dist and dist <= reach then -- only swing when an enemy is in reach
 			pcall(function()
 				tool:Activate()
 			end)
@@ -72,6 +88,11 @@ local function apply(a)
 		-- Walk to the part (or where it was) so the game's own Touched event fires.
 		local part = Core.findWorld(a.data.path)
 		local target = (part and part.Position) or Vector3.new(a.data.x, a.data.y, a.data.z)
+		local plat = part and Core.Brain.data.platforms[a.data.path]
+		if plat and plat.speed >= 0.5 then
+			-- A learned platform keeps moving: aim where it will be when we arrive.
+			target = target + Vector3.new(plat.dir.x, plat.dir.y, plat.dir.z) * (plat.speed * LEAD)
+		end
 		hum:MoveTo(target)
 		return
 	end
@@ -118,7 +139,7 @@ function G.start(mode)
 			return false
 		end
 	end
-	G.replay = { sess = sess, idx = 1, clock = 0 }
+	G.replay = { sess = sess, idx = 1, clock = 0, last = {} }
 	AI.mode = mode
 	Core.toast(mode == "ghost" and "👻 Ghost replay ON" or "🤖 Lend ON (F to reclaim)")
 	return true
@@ -168,7 +189,16 @@ function G.tick(dt)
 	end
 	R.clock += dt
 	while R.idx <= n and acts[R.idx].t <= R.clock do
-		apply(acts[R.idx])
+		local a = acts[R.idx]
+		local key = cooldownKey(a)
+		local cd = key and Core.Brain.data.cooldowns[key]
+		local last = R.last and key and R.last[key]
+		if not (cd and last and R.clock - last < cd) then
+			apply(a)
+			if key and R.last then
+				R.last[key] = R.clock
+			end
+		end
 		R.idx += 1
 	end
 	if R.idx > n then

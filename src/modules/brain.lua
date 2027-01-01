@@ -121,6 +121,9 @@ local function newData()
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
 		tune = copyTune(),
+		cooldowns = {}, -- key -> seconds between successful uses
+		platforms = {}, -- world path -> learned speed and direction
+		foes = {}, -- enemy name -> learned behavior
 		updated = os.time(),
 	}
 end
@@ -132,6 +135,9 @@ local function normalize(d)
 	d.mental = d.mental or {}
 	d.macros = d.macros or {}
 	d.known = d.known or {}
+	d.cooldowns = d.cooldowns or {}
+	d.platforms = d.platforms or {}
+	d.foes = d.foes or {}
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0

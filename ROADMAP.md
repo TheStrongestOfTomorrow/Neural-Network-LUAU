@@ -54,8 +54,13 @@ Update it when a phase finishes.
 - ✅ Replay touches by walking to the part (or its recorded spot).
 - 🟡 Verified by runtime tests only; not yet run in a live game.
 - ✅ Combat: swings and the enemy they hit (health drop, kills); damage taken with distance; replay swings in lend mode.
-- 🟡 Combat verified by runtime tests only. Real NPC health bars, blocks, and cooldown-gated tools are not modeled.
-- ⬜ Learn parts that change without being touched (moving platforms, timers).
+- 🟡 Combat verified by runtime tests only. Real NPC health bars and blocks are not modeled.
+- ✅ Learn moving platforms from position samples (speed and direction); replay leads them.
+- ✅ Learn cooldowns from the gap between effective uses; replay skips a use still cooling down.
+- ✅ Learn enemy behavior: approach and retreat profile, and the engagement range the enemy hurts from. Swing reach follows that range.
+- 🟡 Platforms, cooldowns, and enemy behavior verified by runtime tests only.
+- ⬜ Learn timers (parts that change on a schedule without being touched).
+- ⬜ Enemy avoidance from the learned profile (step back instead of only swinging).
 
 ## Phase 3: Quality and performance
 

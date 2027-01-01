@@ -37,6 +37,7 @@ Core.LocalPlayer.Character = character
 __moves = nil
 
 local function goblin(name, pos, health)
+	Core.foesDirty = true -- the real game sets this from DescendantAdded
 	local m = make("Model", name, workspace, {})
 	local h = make("Humanoid", "Humanoid", m, { Health = health })
 	make("Part", "HumanoidRootPart", m, { Position = pos })
@@ -120,6 +121,7 @@ Core.AI.mode = "lend"
 for _, m in ipairs(workspace:GetChildren()) do
 	if m.Name == "Wolf" then m:Destroy() end
 end
+Core.foesDirty = true
 __activated = 0
 Ghost.replay = { sess = { actions = { swings[1] } }, idx = 1, clock = 0 }
 Ghost.tick(1)
