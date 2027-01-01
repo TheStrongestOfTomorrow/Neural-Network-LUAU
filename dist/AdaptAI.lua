@@ -1292,11 +1292,14 @@ local function handle(text)
 		)
 	elseif cmd == "triggers" then
 		Core.toast("📦 Learned triggers: " .. Sense.Logic.count())
+	elseif cmd == "layout" then
+		UI.resetLayout()
+		Core.toast("🧭 Button and panel moved back to their default spots")
 	elseif cmd == "status" then
 		local pl = Brain.ensurePlace()
 		Core.toast(string.format("📊 %s · sess %d · conf %d%%", AI.mode, #pl.sess, math.floor(pl.conf.seq)))
 	else
-		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status")
+		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|layout|status")
 	end
 end
 
@@ -1880,7 +1883,6 @@ local Optimize = __require("modules/optimize")
 
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
-local MIN_CONF = 25
 local LEAD = 0.6 -- seconds ahead to aim when walking to a moving platform
 local SWING_MIN = 8 -- studs: default swing reach
 local SWING_MAX = 20 -- studs: how far we look for an enemy to swing at
@@ -2360,6 +2362,57 @@ end
 return Insight
 end
 
+__factories["modules/layout"] = function()
+-- layout.lua
+-- Pure screen-layout math for the panel and the 🧠 button: where a window may sit,
+-- how big it may be, and whether a press was a tap or a drag. No Roblox globals,
+-- so tests/luau/layout_test.lua runs it in the real Luau VM.
+
+local Layout = {}
+
+Layout.MARGIN = 6 -- pixels kept between a window and the screen edge
+Layout.TAP_SLOP = 8 -- pixels a press may travel and still count as a tap
+Layout.MIN_W_MOUSE = 380 -- narrowest panel with a mouse
+Layout.MIN_W_TOUCH = 280 -- narrowest panel on a phone or tablet
+Layout.MIN_H = 300
+
+-- Keep a window of size (w, h) fully on screen at top-left (x, y).
+-- A window larger than the screen is pinned to the top-left margin.
+function Layout.clampPosition(x, y, w, h, vw, vh)
+	local m = Layout.MARGIN
+	local maxX = vw - w - m
+	local maxY = vh - h - m
+	local nx = math.max(m, math.min(x, maxX))
+	local ny = math.max(m, math.min(y, maxY))
+	return nx, ny
+end
+
+-- Fit a panel size to the screen. Width and height never go past the screen
+-- (minus margins), and never below the minimum, unless the screen is smaller
+-- than the minimum, in which case the screen wins.
+function Layout.fitSize(w, h, vw, vh, minW, minH, maxW, maxH)
+	local room = vw - 2 * Layout.MARGIN
+	local roomH = vh - 2 * Layout.MARGIN
+	local nw = math.min(math.max(w, minW), maxW or math.huge)
+	local nh = math.min(math.max(h, minH), maxH or math.huge)
+	nw = math.min(nw, room)
+	nh = math.min(nh, roomH)
+	return math.max(1, nw), math.max(1, nh)
+end
+
+-- Narrowest allowed panel for the input device.
+function Layout.minWidth(isTouch)
+	return isTouch and Layout.MIN_W_TOUCH or Layout.MIN_W_MOUSE
+end
+
+-- True when a press moved so little that it should count as a tap.
+function Layout.isTap(dx, dy)
+	return math.sqrt(dx * dx + dy * dy) <= Layout.TAP_SLOP
+end
+
+return Layout
+end
+
 __factories["modules/learning"] = function()
 -- learning.lua
 -- The learning math. Pure functions, no state, no Roblox calls.
@@ -2398,7 +2451,6 @@ local Brain = __require("modules/brain")
 local Insight = __require("modules/insight")
 local Sense = __require("modules/sense")
 local Hazard = __require("modules/hazard")
-local Route = __require("modules/route")
 
 local Observer = { active = false, sess = nil, lastPos = Vector3.zero, acc = 0, wasAir = false }
 
@@ -2417,7 +2469,6 @@ local FALL_AIR = 1.0 -- seconds in the air before a landing counts as a fall, no
 local HAZARD_TOUCH = 2.0 -- seconds: a touch this recent is the suspect for a hurt or death
 local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
 local MAX_TRACK = 8 -- moving parts sampled at once
-local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
 local COOLDOWN_MIN = 0.2 -- gaps shorter than this between effective uses are not cooldowns
 
 -- Weak keys: a part that is destroyed does not stay in memory here.
@@ -2459,6 +2510,7 @@ function Observer.start()
 		end)
 	end)
 	Core.toast("👁 Observer ON (learning from you)")
+	return true
 end
 
 function Observer.stop()
@@ -2923,9 +2975,9 @@ function Observer.finishEffect()
 			fx.canCollide = tostring(b.canCollide) .. " -> " .. tostring(a.canCollide)
 		end
 		if b.pos and a.pos then
-			local d = math.floor((a.pos - b.pos).Magnitude + 0.5)
-			if d > 0 then
-				fx.moved = d
+			local dist = math.floor((a.pos - b.pos).Magnitude + 0.5)
+			if dist > 0 then
+				fx.moved = dist
 			end
 		end
 		if next(fx) ~= nil then
@@ -2942,15 +2994,15 @@ function Observer.finishEffect()
 		end
 	end
 	if p.key and hasChange(effect) then
-		local now = os.clock()
+		local t0 = os.clock()
 		local last = Observer.lastHit[p.key]
 		local cds = Core.Brain.data and Core.Brain.data.cooldowns
-		if last and cds and now - last >= COOLDOWN_MIN then
-			local gap = now - last
+		if last and cds and t0 - last >= COOLDOWN_MIN then
+			local gap = t0 - last
 			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
 			Brain.touch()
 		end
-		Observer.lastHit[p.key] = now
+		Observer.lastHit[p.key] = t0
 	end
 	p.act.data.effect = effect
 end
@@ -3932,6 +3984,7 @@ local Ghost = __require("modules/ghost")
 local Perf = __require("modules/perf")
 local Optimize = __require("modules/optimize")
 local Sense = __require("modules/sense")
+local Layout = __require("modules/layout")
 
 local UI = {
 	visible = true,
@@ -4042,18 +4095,44 @@ local function isMove(i)
 	return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch
 end
 
-local function draggable(handle, target)
-	local active, startInput, startPos = false, nil, nil
+-- Screen size in pixels. Falls back to a common size when no camera is ready yet.
+local function viewport()
+	local cam = workspace.CurrentCamera
+	local v = cam and cam.ViewportSize
+	if v and type(v.X) == "number" and type(v.Y) == "number" and v.X > 0 then
+		return v.X, v.Y
+	end
+	return 1280, 720
+end
+
+-- Top-left of a GUI in pixels. Scale is resolved against the screen.
+local function pixelPos(gui)
+	local vw, vh = viewport()
+	local p = gui.Position
+	return p.X.Scale * vw + p.X.Offset, p.Y.Scale * vh + p.Y.Offset
+end
+
+-- Move a window, keeping it on screen. A press that never leaves its small
+-- area counts as a tap (onTap). Release is read from the whole screen, so a
+-- drag that ends off the handle still stops.
+local function draggable(handle, target, onTap, onMoved)
+	local active, startInput, startX, startY, moved = false, nil, 0, 0, false
 	track(handle.InputBegan:Connect(function(i)
 		if isPress(i) then
 			active = true
+			moved = false
 			startInput = i.Position
-			startPos = target.Position
+			startX, startY = pixelPos(target)
 		end
 	end))
-	track(handle.InputEnded:Connect(function(i)
-		if isPress(i) then
+	track(Core.UserInput.InputEnded:Connect(function(i)
+		if isPress(i) and active then
 			active = false
+			if not moved and onTap then
+				onTap()
+			elseif moved and onMoved then
+				onMoved()
+			end
 		end
 	end))
 	track(Core.UserInput.InputChanged:Connect(function(i)
@@ -4061,7 +4140,13 @@ local function draggable(handle, target)
 			return
 		end
 		local d = i.Position - startInput
-		target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		if not moved and Layout.isTap(d.X, d.Y) then
+			return
+		end
+		moved = true
+		local vw, vh = viewport()
+		local x, y = Layout.clampPosition(startX + d.X, startY + d.Y, target.AbsoluteSize.X, target.AbsoluteSize.Y, vw, vh)
+		target.Position = UDim2.fromOffset(x, y)
 	end))
 end
 
@@ -4084,9 +4169,9 @@ local function resizable(handle, target)
 			return
 		end
 		local d = i.Position - startInput
-		local w = math.clamp(startSize.X + d.X, 380, 640)
-		local h = math.clamp(startSize.Y + d.Y, 300, 560)
-		target.Size = UDim2.new(0, w, 0, h)
+		local vw, vh = viewport()
+		local w, h = Layout.fitSize(startSize.X + d.X, startSize.Y + d.Y, vw, vh, Layout.minWidth(Core.isMobile), Layout.MIN_H, 640, 560)
+		target.Size = UDim2.fromOffset(w, h)
 	end))
 end
 
@@ -4194,10 +4279,41 @@ function UI.toast(msg)
 	end)
 end
 
+-- Fit the panel to the current screen and keep it on screen.
+function UI.fit()
+	local f = UI.frame
+	if not f then
+		return
+	end
+	local vw, vh = viewport()
+	local w, h = Layout.fitSize(f.Size.X.Offset, f.Size.Y.Offset, vw, vh, Layout.minWidth(Core.isMobile), Layout.MIN_H, 640, 560)
+	f.Size = UDim2.fromOffset(w, h)
+	local px, py = pixelPos(f)
+	local x, y = Layout.clampPosition(px, py, w, h, vw, vh)
+	f.Position = UDim2.fromOffset(x, y)
+end
+
+-- Put the 🧠 button and the panel back at their default spots.
+function UI.resetLayout()
+	UI.miniPos = nil
+	UI.framePos = nil
+	if UI.mini then
+		UI.mini.Position = UDim2.new(0, 10, 0.4, 0)
+	end
+	if UI.frame then
+		UI.frame.Size = UDim2.new(0, 480, 0, 400)
+		UI.frame.Position = UDim2.new(0, 10, 0.1, 0)
+	end
+	UI.fit()
+end
+
 function UI.toggle()
 	UI.visible = not UI.visible
 	if UI.frame then
 		UI.frame.Visible = UI.visible
+		if UI.visible then
+			UI.fit()
+		end
 	end
 	if UI.mini then
 		UI.mini.Visible = not UI.visible
@@ -4891,7 +5007,7 @@ function UI.build()
 	local mini = new("TextButton", {
 		Text = "🧠",
 		Size = UDim2.new(0, 42, 0, 42),
-		Position = UDim2.new(0, 10, 0.4, 0),
+		Position = UI.miniPos and UDim2.fromOffset(UI.miniPos[1], UI.miniPos[2]) or UDim2.new(0, 10, 0.4, 0),
 		BackgroundColor3 = Theme.c.acc,
 		TextColor3 = Color3.new(1, 1, 1),
 		Font = Enum.Font.GothamBold,
@@ -4900,12 +5016,15 @@ function UI.build()
 		Visible = not UI.visible,
 	}, sg)
 	corner(mini, 21)
-	track(mini.MouseButton1Click:Connect(UI.toggle))
 	UI.mini = mini
+	-- A tap opens or closes the panel; a drag moves the button and remembers where it went.
+	draggable(mini, mini, UI.toggle, function()
+		UI.miniPos = { mini.Position.X.Offset, mini.Position.Y.Offset }
+	end)
 
 	local f = new("Frame", {
 		Size = UDim2.new(0, 480, 0, 400),
-		Position = UDim2.new(0, 10, 0.1, 0),
+		Position = UI.framePos and UDim2.fromOffset(UI.framePos[1], UI.framePos[2]) or UDim2.new(0, 10, 0.1, 0),
 		BackgroundColor3 = Theme.c.bg,
 		BorderSizePixel = 0,
 		Visible = UI.visible,
@@ -4952,7 +5071,9 @@ function UI.build()
 	}, header)
 	corner(close, 6)
 	track(close.MouseButton1Click:Connect(UI.toggle))
-	draggable(header, f)
+	draggable(header, f, nil, function()
+		UI.framePos = { f.Position.X.Offset, f.Position.Y.Offset }
+	end)
 
 	-- Tabs
 	local tabBar = new("Frame", {
@@ -5086,7 +5207,7 @@ __factories["entrypoint"] = function()
 	through the executor's file API.
 
 	Keys (PC):  G observe | H ghost replay | K clone (curious) | F reclaim | J panel
-	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status|help
+	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|layout|status|help
 
 	Brains: every game can have many brains. Load one in the Brains tab; nothing loads automatically.
 ]]

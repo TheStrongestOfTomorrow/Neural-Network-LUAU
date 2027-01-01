@@ -81,11 +81,14 @@ local function handle(text)
 		)
 	elseif cmd == "triggers" then
 		Core.toast("📦 Learned triggers: " .. Sense.Logic.count())
+	elseif cmd == "layout" then
+		UI.resetLayout()
+		Core.toast("🧭 Button and panel moved back to their default spots")
 	elseif cmd == "status" then
 		local pl = Brain.ensurePlace()
 		Core.toast(string.format("📊 %s · sess %d · conf %d%%", AI.mode, #pl.sess, math.floor(pl.conf.seq)))
 	else
-		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status")
+		Core.toast("📖 /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|layout|status")
 	end
 end
 

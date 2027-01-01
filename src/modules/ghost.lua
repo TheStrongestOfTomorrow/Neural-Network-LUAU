@@ -11,7 +11,6 @@ local Optimize = require(script.Parent.optimize)
 
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
-local MIN_CONF = 25
 local LEAD = 0.6 -- seconds ahead to aim when walking to a moving platform
 local SWING_MIN = 8 -- studs: default swing reach
 local SWING_MAX = 20 -- studs: how far we look for an enemy to swing at
