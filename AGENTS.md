@@ -125,3 +125,12 @@ Append one entry per session. Newest last.
   gives the velocity at a point. Platform speed here comes from position samples over time, so it
   does not depend on those fields. Source:
   https://create.roblox.com/docs/reference/engine/classes/BasePart
+- **Session: PR #6 merged; first real test report.** PR #6 merged into `main` (merge commit
+  with head `1ea3c4d`). `main` now serves the same `dist/AdaptAI.lua` as the branch, so the
+  README loadstring URL gets the new build. User test in Tower of Hell (an obby, observe only):
+  the AI tried both sides to get up rather than copying one side, but fell. Tokens went 500 to 0,
+  and the overall, movement, and UI bars filled. Likely cause of the token drain (from code,
+  not measured): movement is sampled every 0.15 s and each sample costs 0.4 tokens, against 0.8
+  regen per second, so steady movement drains the budget in a few minutes. Recording stops at 0.
+  Next agent: confirm the drain with a timed run, then decide between a larger default cap,
+  lower sample rate while moving, or Thinking off for training. Start at "Next tasks" item 1.
