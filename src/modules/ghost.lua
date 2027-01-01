@@ -132,6 +132,7 @@ function G.start(mode)
 	local _, _, hum = Core.char()
 	if mode == "lend" then
 		if not hum then
+			Core.toast("⚠️ Lend needs your character. Wait for it to spawn, then try again.")
 			return false
 		end
 		G.origSpeed = hum.WalkSpeed
