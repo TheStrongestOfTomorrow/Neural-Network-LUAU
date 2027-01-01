@@ -50,6 +50,19 @@ function Hazard.floorPart(hrp)
 	return r and r.Instance or nil
 end
 
+-- Is the floor under a point a known killer? One raycast, used to check a few targets.
+function Hazard.deadlyAt(pos, exclude)
+	local pl = Brain.isActive() and Brain.ensurePlace() or nil
+	if not pl or not pl.hazards or next(pl.hazards) == nil then
+		return false -- nothing learned yet: no raycast needed
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { exclude, Core.LocalPlayer.Character }
+	local r = workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -8, 0), params)
+	return r ~= nil and Hazard.verdict(pl, Hazard.keyOf(r.Instance)) == "deadly"
+end
+
 -- Pure verdict from the evidence counts.
 function Hazard.verdictOf(e)
 	if not e then

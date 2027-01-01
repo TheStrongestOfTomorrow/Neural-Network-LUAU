@@ -340,4 +340,47 @@ Observer.finishEffect()
 check(op.hazards[hkey].safe == safeBefore + 1, "a touch with no damage counts as a safe walk-over for a known part")
 Observer.stop()
 
+-- ===== 6. Standing still costs nothing; explore skips known killers ==========
+-- 6a. A clone whose walk is stopped records one sample, then nothing (no token drain).
+__world = { gap = nil, kill = nil }
+Brain.create("IdleTokens")
+local ip = Brain.ensurePlace()
+ip.tune.minConf = 0
+ip.sess = { { id = 1, type = "self", start = 0, actions = { { type = "move", t = 0, data = { x = 1, y = 0, z = 1 } } } } }
+Brain.recalc(ip)
+ip.route = {}
+Core.Settings.clones = 1
+Core.Settings.cloneBehaviors = { "reach" }
+heroRoot.Position = Vector3.new(0, 0, 0)
+Route.mark()
+heroRoot.Position = Vector3.new(40, 0, 0)
+Route.mark()
+Core.Settings.thinking = true
+Core.Tokens.max = 500
+Core.Tokens.cur = 500
+check(Clone.start() == true, "idle test: a clone starts with a route")
+local idleSlot = Clone.list[1]
+local idleHum = idleSlot.model:FindFirstChildOfClass("Humanoid")
+idleHum.MoveTo = function() end -- the clone is held in place: it has a path but does not walk
+local before = Core.Tokens.cur
+for _ = 1, 600 do
+	Clone.tick(0.1)
+end
+local spent = before - Core.Tokens.cur
+check(spent <= 0.41, "a clone standing still for 60 s spends at most one sample (" .. string.format("%.2f", spent) .. " tokens)")
+Clone.stop()
+
+-- 6b. Explore never picks a cell whose floor is a known killer, even if it scores highest.
+__world = { gap = nil, kill = { 20, 24 } }
+local ep = Brain.ensurePlace()
+Hazard.recordHurt(ep, Hazard.keyOf(killPart), 100)
+ep.mental = {
+	killerCell = { x = 22, y = 0, z = 0, visits = 1, tag = "safe" }, -- best score, but on the killer
+	floorCell = { x = 26, y = 0, z = 0, visits = 1, tag = "safe" }, -- safe floor, a little lower
+}
+heroRoot.Position = Vector3.new(-40, 0, 0)
+local pick = Clone.pickTarget(heroRoot, "explore", nil)
+check(pick.X == 26, "explore skips the killer cell and picks the safe floor (picked x = " .. tostring(pick.X) .. ")")
+__world = { gap = nil, kill = nil }
+
 print("ALL HAZARD TESTS PASSED")

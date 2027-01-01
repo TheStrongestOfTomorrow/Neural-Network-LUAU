@@ -120,7 +120,7 @@ game or a real executor. Only the user's testing can do that.
 
 ## Next tasks (in order)
 
-1. **Live test of routes, gaps, launch jumps, and hazards** on a real game (kill bricks, spikes): mark start and goal, run Reach goal with
+1. **Live test of routes, gaps, launch jumps, hazards, token drain, and lend** (user's report blocks next work) on a real game (kill bricks, spikes): mark start and goal, run Reach goal with
    2 to 4 clones, and report what blocks them (jump height, gaps, moving parts, doors). Tune
    `Route.JUMP_UP`, `Route.JUMP_RANGE`, and the clone speed from what is seen. Also check the
    cost of the raycast search on a phone (expansions per frame, `PLAN_EXPANSIONS`).
@@ -184,6 +184,22 @@ Append one entry per session. Newest last.
   height and landing are unproven. Known gaps: `Vision.hits` unread by decisions; explore picks can target
   cells on a known killer (the planner then waits).
   Next agent: start at "Next tasks" item 1.
+
+### Session: branch arena/984bfea2 (token drain, lend, explore-killer fix)
+
+- Branch was behind PR #8. Merged `origin/main` into it (AGENTS.md conflict resolved to main's list).
+- **Token drain (idle clones):** a curious clone now records a sample only after moving 1.5 studs
+  (`MOVE_MIN` in clone.lua). A standing clone spends one sample, not one every 0.15 s. Test 6a in
+  hazard_scenarios.lua. This drain existed in every version since `0267ea8`, not a regression.
+- **Explore skips known killers:** `pickTarget` ranks cells, then checks the top 6 with
+  `Hazard.deadlyAt` (one raycast each). Test 6b.
+- **Ghost replay does not spend tokens, by design** (same in every version). Left unchanged. Open
+  question for the user: should replay drain the bar? That is a design change, not a bug fix.
+- **Lend:** the code path looks correct, and the tests pass. The one silent failure was no character,
+  which now shows a toast. Root cause of the user's lend failure is NOT confirmed. Ask the user what
+  the toast or log says during a failing lend.
+- Runtime tests need `lupa` (`pip install lupa`). Without it, 10 tests skip silently.
+- Enemy learning is still not started (waiting on the user's test report).
 
 ## Research log
 

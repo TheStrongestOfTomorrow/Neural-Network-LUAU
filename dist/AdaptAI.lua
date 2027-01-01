@@ -794,6 +794,7 @@ local Perf = __require("modules/perf")
 local Learning = __require("modules/learning")
 local Optimize = __require("modules/optimize")
 local Route = __require("modules/route")
+local Hazard = __require("modules/hazard")
 
 local C = {
 	active = false,
@@ -876,9 +877,13 @@ local function crowdTick(dt)
 end
 
 -- Pick a waypoint for an exploring clone. "cautious" only takes well-walked cells.
-local function pickTarget(hrp, behavior)
+-- Candidates are ranked first; the best few are checked for a known killer underfoot,
+-- so a clone does not pick a target it would have to walk into.
+local PICK_CHECKS = 6 -- how many top candidates get a floor check (one raycast each)
+
+local function pickTarget(hrp, behavior, exclude)
 	local pl = Brain.ensurePlace()
-	local best, bestScore = nil, -math.huge
+	local cands = {}
 	local near, far = Perf.lodBands.near, Perf.lodBands.far
 	for _, lm in pairs(pl.mental) do
 		local pos = Vector3.new(lm.x, lm.y, lm.z)
@@ -891,13 +896,20 @@ local function pickTarget(hrp, behavior)
 				+ (visits < 3 and 30 or 0)
 				+ Learning.spatialInfluence(dist, 80) * 20
 				+ Optimize.targetBonus(pl, lm)
-			if score > bestScore then
-				bestScore, best = score, pos
-			end
+			cands[#cands + 1] = { pos = pos, score = score }
 		end
 	end
-	return best or (hrp.CFrame.LookVector * 20 + hrp.Position)
+	table.sort(cands, function(a, b)
+		return a.score > b.score
+	end)
+	for i = 1, math.min(PICK_CHECKS, #cands) do
+		if not Hazard.deadlyAt(cands[i].pos, exclude) then
+			return cands[i].pos
+		end
+	end
+	return hrp.CFrame.LookVector * 20 + hrp.Position
 end
+C.pickTarget = pickTarget
 
 local function walkTo(slot, pos)
 	local hum = slotHum(slot)
@@ -911,6 +923,7 @@ end
 local LAUNCH_RANGE = 2.5 -- studs from a launch point where the jump is pressed
 local CHECK_EVERY = 0.25 -- seconds between forward checks while following a path
 local NO_ROUTE_WAIT = 3 -- seconds to wait before planning again after no route
+local MOVE_MIN = 1.5 -- studs a clone must move before its next sample is recorded
 
 -- Clone one step: choose a target, plan a raycast route (spread over frames),
 -- follow it, and sample the movement into this clone's own session.
@@ -970,7 +983,7 @@ local function stepSlot(slot, dt, planning)
 	-- Plan when there is no path left.
 	if not slot.path or slot.idx > #slot.path then
 		if not slot.search then
-			local target = (behavior == "reach" and route.goal) or pickTarget(hrp, behavior)
+			local target = (behavior == "reach" and route.goal) or pickTarget(hrp, behavior, slot.model)
 			slot.target = target
 			slot.env = Route.worldEnv(slot.model, hrp.Position.Y)
 			slot.search = Route.newSearch(slot.env, hrp.Position, target)
@@ -1023,12 +1036,15 @@ local function stepSlot(slot, dt, planning)
 		end
 	end
 
-	-- Sample movement at a steady cadence (not every frame), per clone.
+	-- Sample movement at a steady cadence, and only when the clone has really moved.
+	-- A standing clone records nothing, so it does not spend tokens.
 	slot.sampleAcc += dt
 	if slot.sampleAcc >= SAMPLE then
 		slot.sampleAcc = 0
-		if Core.tokensSpend(T.cost.rec) then
-			local pos = hrp.Position
+		local pos = hrp.Position
+		local moved = slot.lastRec and Route.flat(pos, slot.lastRec) or math.huge
+		if moved >= MOVE_MIN and Core.tokensSpend(T.cost.rec) then
+			slot.lastRec = pos
 			slot.sess.actions[#slot.sess.actions + 1] = {
 				type = "curious_move",
 				t = os.clock() - slot.sess.start,
@@ -1985,6 +2001,7 @@ function G.start(mode)
 	local _, _, hum = Core.char()
 	if mode == "lend" then
 		if not hum then
+			Core.toast("⚠️ Lend needs your character. Wait for it to spawn, then try again.")
 			return false
 		end
 		G.origSpeed = hum.WalkSpeed
@@ -2144,6 +2161,19 @@ function Hazard.floorPart(hrp)
 	params.FilterDescendantsInstances = { char }
 	local r = workspace:Raycast(hrp.Position + Vector3.new(0, 1, 0), Vector3.new(0, -7, 0), params)
 	return r and r.Instance or nil
+end
+
+-- Is the floor under a point a known killer? One raycast, used to check a few targets.
+function Hazard.deadlyAt(pos, exclude)
+	local pl = Brain.isActive() and Brain.ensurePlace() or nil
+	if not pl or not pl.hazards or next(pl.hazards) == nil then
+		return false -- nothing learned yet: no raycast needed
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { exclude, Core.LocalPlayer.Character }
+	local r = workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -8, 0), params)
+	return r ~= nil and Hazard.verdict(pl, Hazard.keyOf(r.Instance)) == "deadly"
 end
 
 -- Pure verdict from the evidence counts.
