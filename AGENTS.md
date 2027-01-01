@@ -104,3 +104,7 @@ Append one entry per session. Newest last.
   gives the velocity at a point. Platform speed here comes from position samples over time, so it
   does not depend on those fields. Source:
   https://create.roblox.com/docs/reference/engine/classes/BasePart
+- **Session: handoff check (same branch).** Pushed `0267ea8` to PR #6. CI "Build AdaptAI" passed
+  on that commit. Tooling note: `gh pr edit` fails with a GraphQL error about deprecated Projects
+  (classic); update PR title and body with `gh api -X PATCH repos/<owner>/<repo>/pulls/<n>` instead.
+  Next agent: start at "Next tasks" item 1.
