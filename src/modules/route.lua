@@ -10,6 +10,7 @@
 
 local Core = require(script.Parent.core)
 local Brain = require(script.Parent.brain)
+local Hazard = require(script.Parent.hazard)
 
 local Route = {}
 
@@ -79,6 +80,17 @@ for dx = -2, 2 do
 	end
 end
 
+-- A walk from a to b is only safe if there is floor all the way (a gap shorter than a
+-- cell is still a gap). Checked every FLOOR_STEP studs. Environments without
+-- floorAlong (tests) are trusted.
+Route.FLOOR_STEP = 1.5
+function Route.floorAlong(env, a, b)
+	if not env.floorAlong then
+		return true
+	end
+	return env.floorAlong(a, b, Route.FLOOR_STEP)
+end
+
 local function groundAt(s, ix, iz)
 	local k = ix .. ":" .. iz
 	local v = s.cache[k]
@@ -124,6 +136,12 @@ local function rebuild(s, node)
 		cur = cur.parent
 	end
 	list[#list + 1] = { pos = s.goal, jump = false }
+	-- A jump lands on the next waypoint, so the walker must jump from the one before it.
+	for i = 2, #list do
+		if list[i].jump then
+			list[i - 1].launch = true
+		end
+	end
 	return list
 end
 
@@ -139,9 +157,9 @@ local function expand(s, cur)
 			local dist = flat(here, center)
 			local dy = ny - cur.y
 			local cost, jump
-			if o[3] and math.abs(dy) <= Route.STEP and env.clear(here, center) then
+			if o[3] and math.abs(dy) <= Route.STEP and env.clear(here, center) and Route.floorAlong(env, here, center) then
 				cost = dist
-			elseif o[3] and dy < -Route.STEP and dy >= -Route.DROP and env.clear(here, center) then
+			elseif o[3] and dy < -Route.STEP and dy >= -Route.DROP and env.clear(here, center) and Route.floorAlong(env, here, center) then
 				cost = dist + 2
 			elseif dy > Route.STEP and dy <= Route.JUMP_UP and dist <= Route.JUMP_RANGE and env.jumpClear(here, center) then
 				cost = dist * 1.6 + 4
@@ -221,13 +239,29 @@ function Route.worldEnv(exclude, refY)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { exclude }
+	local pl = Brain.isActive() and Brain.ensurePlace() or nil
 	local env = {}
 	function env.ground(x, z)
 		local r = workspace:Raycast(Vector3.new(x, refY + 40, z), Vector3.new(0, -80, 0), params)
 		if r and r.Normal and r.Normal.Y >= 0.6 then
+			-- Known killers are not standable: the planner must jump over them or go around.
+			if Hazard.verdict(pl, Hazard.keyOf(r.Instance)) == "deadly" then
+				return nil
+			end
 			return r.Position.Y
 		end
 		return nil
+	end
+	function env.floorAlong(a, b, step)
+		local d = flat(a, b)
+		local n = math.max(1, math.ceil(d / step))
+		for i = 1, n - 1 do
+			local t = i / n
+			if not env.ground(a.X + (b.X - a.X) * t, a.Z + (b.Z - a.Z) * t) then
+				return false
+			end
+		end
+		return true
 	end
 	function env.clear(a, b)
 		-- Two heights: knee and body. Any wall in between blocks the walk.

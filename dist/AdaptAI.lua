@@ -135,6 +135,8 @@ local function newData()
 		mental = {},
 		macros = {},
 		known = {},
+		route = {},
+		hazards = {},
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
 		tune = copyTune(),
@@ -156,6 +158,7 @@ local function normalize(d)
 	d.platforms = d.platforms or {}
 	d.foes = d.foes or {}
 	d.route = d.route or {} -- { start = {x,y,z}, goal = {x,y,z} } set by the route marker
+	d.hazards = d.hazards or {} -- [part path] = { hurt, dead, safe, lastDmg }: what hurt the player
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0
@@ -896,17 +899,18 @@ local function pickTarget(hrp, behavior)
 	return best or (hrp.CFrame.LookVector * 20 + hrp.Position)
 end
 
-local function walkTo(slot, pos, jump)
+local function walkTo(slot, pos)
 	local hum = slotHum(slot)
 	if not hum then
 		return
 	end
 	hum.WalkSpeed = SPEED
 	hum:MoveTo(pos)
-	if jump then
-		hum.Jump = true
-	end
 end
+
+local LAUNCH_RANGE = 2.5 -- studs from a launch point where the jump is pressed
+local CHECK_EVERY = 0.25 -- seconds between forward checks while following a path
+local NO_ROUTE_WAIT = 3 -- seconds to wait before planning again after no route
 
 -- Clone one step: choose a target, plan a raycast route (spread over frames),
 -- follow it, and sample the movement into this clone's own session.
@@ -954,6 +958,15 @@ local function stepSlot(slot, dt, planning)
 		slot.lastPos = hrp.Position
 	end
 
+	-- After no route, wait before trying again (the world may look different by then).
+	if slot.wait and slot.wait > 0 then
+		slot.wait -= dt
+		if slot.wait > 0 then
+			return
+		end
+		slot.wait = nil
+	end
+
 	-- Plan when there is no path left.
 	if not slot.path or slot.idx > #slot.path then
 		if not slot.search then
@@ -966,17 +979,18 @@ local function stepSlot(slot, dt, planning)
 			local st = Route.step(slot.search, PLAN_EXPANSIONS)
 			if st == "found" then
 				slot.path = slot.search.path
-				slot.idx = 2
+				slot.idx = 1 -- the start node is kept so a jump from the spot works
 				slot.search = nil
 				slot.fails = 0
 			elseif st == "failed" then
+				-- No safe route: do not walk at the target (it may cross a known killer).
+				-- Wait, then plan again with what has been learned since.
 				slot.fails += 1
 				slot.search = nil
-				-- No raycast route: walk straight at the target instead of standing still.
-				slot.path = { { pos = slot.target, jump = false } }
-				slot.idx = 1
+				slot.path = nil
+				slot.wait = NO_ROUTE_WAIT
 				if behavior == "reach" and slot.fails == 3 then
-					Core.toast("⚠️ A clone cannot find a route to the goal yet. It keeps trying.")
+					Core.toast("⚠️ No safe route to the goal yet. The clone waits and tries again.")
 				end
 			end
 		end
@@ -984,7 +998,26 @@ local function stepSlot(slot, dt, planning)
 
 	local wp = slot.path and slot.path[slot.idx]
 	if wp then
-		walkTo(slot, wp.pos, wp.jump and hrp.Position.Y < wp.pos.Y - 1)
+		-- Launch point: press jump here, so the gap or ledge is cleared.
+		if wp.launch and Route.flat(hrp.Position, wp.pos) <= LAUNCH_RANGE then
+			local hum = slotHum(slot)
+			if hum and hum.FloorMaterial ~= Enum.Material.Air then
+				hum.Jump = true
+			end
+		end
+		-- Forward check: a wall or a newly learned killer on a flat segment means replan.
+		slot.checkAcc = (slot.checkAcc or 0) + dt
+		if slot.checkAcc >= CHECK_EVERY and not wp.launch and slot.env and math.abs(wp.pos.Y - hrp.Position.Y) <= Route.STEP then
+			slot.checkAcc = 0
+			if not slot.env.clear(hrp.Position, wp.pos) or not Route.floorAlong(slot.env, hrp.Position, wp.pos) then
+				slot.path = nil
+				slot.search = nil
+				wp = nil
+			end
+		end
+	end
+	if wp then
+		walkTo(slot, wp.pos)
 		if Route.flat(hrp.Position, wp.pos) < Route.REACH then
 			slot.idx += 1
 		end
@@ -2060,6 +2093,150 @@ end
 return G
 end
 
+__factories["modules/hazard"] = function()
+-- hazard.lua
+-- What the player learned about world parts that hurt: kill bricks, spikes, lava.
+-- Evidence comes from observation (observer.lua): health dropped while standing on or
+-- touching a part with no enemy near, or the character died there. A part the player
+-- walked on with no damage counts as safe.
+--
+-- Verdicts (per part, kept per place in pl.hazards):
+--   "deadly"  the part hurt or killed the player, and the brain has no strong proof it is safe
+--   "safe"    the player walked on it at least SAFE_MIN times and it never hurt them
+--   nil       no evidence either way (the planner treats it as ordinary ground)
+--
+-- Falls are not hazards: a long drop that ends in damage is skipped by the observer.
+-- Pure functions over the memory table, plus a raycast helper to find the floor.
+
+local Core = __require("modules/core")
+local Brain = __require("modules/brain")
+
+local Hazard = {}
+
+Hazard.SAFE_MIN = 2 -- safe walk-overs needed before a part counts as safe
+Hazard.SAFE_RATIO = 3 -- safe walk-overs per recorded hurt needed to overrule the hurt
+Hazard.DEATH_WEIGHT = 2 -- one death counts as this many hurts
+Hazard.CAP = 300 -- parts remembered per place; the weakest evidence is dropped first
+
+local keyCache = setmetatable({}, { __mode = "k" })
+
+-- A stable key for a part: its world path. Cached per instance.
+function Hazard.keyOf(part)
+	if not part then
+		return nil
+	end
+	local k = keyCache[part]
+	if not k then
+		k = Core.worldPath(part)
+		keyCache[part] = k
+	end
+	return k
+end
+
+-- The part under the player's feet, or nil. Excludes the character.
+function Hazard.floorPart(hrp)
+	if not hrp then
+		return nil
+	end
+	local char = Core.LocalPlayer.Character
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { char }
+	local r = workspace:Raycast(hrp.Position + Vector3.new(0, 1, 0), Vector3.new(0, -7, 0), params)
+	return r and r.Instance or nil
+end
+
+-- Pure verdict from the evidence counts.
+function Hazard.verdictOf(e)
+	if not e then
+		return nil
+	end
+	local bad = (e.hurt or 0) + Hazard.DEATH_WEIGHT * (e.dead or 0)
+	local safe = e.safe or 0
+	if bad == 0 then
+		return (safe >= Hazard.SAFE_MIN) and "safe" or nil
+	end
+	if safe >= Hazard.SAFE_RATIO * bad and safe >= Hazard.SAFE_MIN then
+		return "safe"
+	end
+	return "deadly"
+end
+
+function Hazard.verdict(pl, key)
+	if not pl or not pl.hazards or not key then
+		return nil
+	end
+	return Hazard.verdictOf(pl.hazards[key])
+end
+
+-- Is this part known to hurt? The planner avoids standing on these.
+function Hazard.isDeadly(part)
+	local pl = Brain.isActive() and Brain.ensurePlace() or nil
+	return Hazard.verdict(pl, Hazard.keyOf(part)) == "deadly"
+end
+
+-- Keep the memory bounded: drop the entry with the least evidence when over the cap.
+local function trim(pl)
+	local n, weakest, weakKey = 0, math.huge, nil
+	for k, e in pairs(pl.hazards) do
+		n += 1
+		local w = (e.hurt or 0) + (e.dead or 0) * Hazard.DEATH_WEIGHT + (e.safe or 0)
+		if w < weakest then
+			weakest, weakKey = w, k
+		end
+	end
+	if n > Hazard.CAP and weakKey then
+		pl.hazards[weakKey] = nil
+	end
+end
+
+local function entry(pl, key)
+	pl.hazards = pl.hazards or {}
+	local e = pl.hazards[key]
+	if not e then
+		e = { hurt = 0, dead = 0, safe = 0, lastDmg = 0 }
+		pl.hazards[key] = e
+		trim(pl)
+	end
+	return e
+end
+
+-- The part hurt the player by `dmg` with no enemy near.
+function Hazard.recordHurt(pl, key, dmg)
+	if not pl or not key then
+		return
+	end
+	local e = entry(pl, key)
+	e.hurt = e.hurt + 1
+	e.lastDmg = dmg or 0
+	Brain.touch()
+end
+
+-- The part killed the player.
+function Hazard.recordDeath(pl, key)
+	if not pl or not key then
+		return
+	end
+	local e = entry(pl, key)
+	e.dead = e.dead + 1
+	Brain.touch()
+end
+
+-- The player stood on the part and took no damage.
+-- Only parts already in memory count: a part that never hurt needs no proof of safety,
+-- and recording every touched part would grow the brain and force saves.
+function Hazard.recordSafe(pl, key)
+	if not pl or not key or not pl.hazards or not pl.hazards[key] then
+		return
+	end
+	local e = pl.hazards[key]
+	e.safe = e.safe + 1
+	Brain.touch()
+end
+
+return Hazard
+end
+
 __factories["modules/insight"] = function()
 -- insight.lua
 -- Short-term awareness: action macros (bigrams), novelty anomalies,
@@ -2190,6 +2367,8 @@ local Core = __require("modules/core")
 local Brain = __require("modules/brain")
 local Insight = __require("modules/insight")
 local Sense = __require("modules/sense")
+local Hazard = __require("modules/hazard")
+local Route = __require("modules/route")
 
 local Observer = { active = false, sess = nil, lastPos = Vector3.zero, acc = 0, wasAir = false }
 
@@ -2204,6 +2383,8 @@ local TOUCH_COOLDOWN = 1.5 -- seconds before the same part is learned again
 local ENEMY_RANGE = 12 -- studs: how far an enemy counts as 'near' when attacking or hurt
 local FOE_SCAN = 1.0 -- seconds between enemy behavior scans (scanning every frame is slow)
 local STILL = 0.5 -- studs/s: closing or leaving slower than this counts as idle
+local FALL_AIR = 1.0 -- seconds in the air before a landing counts as a fall, not a hazard
+local HAZARD_TOUCH = 2.0 -- seconds: a touch this recent is the suspect for a hurt or death
 local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
 local MAX_TRACK = 8 -- moving parts sampled at once
 local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
@@ -2264,7 +2445,9 @@ function Observer.stop()
 	Observer.disconnect(Observer.childConn)
 	Observer.disconnect(Observer.toolConn)
 	Observer.disconnect(Observer.charConn)
+	Observer.disconnect(Observer.diedConn)
 	Observer.touchConn, Observer.childConn, Observer.toolConn, Observer.charConn = nil, nil, nil, nil
+	Observer.diedConn = nil
 	local pl = Brain.ensurePlace()
 	if Observer.sess and #Observer.sess.actions > 2 then
 		table.insert(pl.sess, Observer.sess)
@@ -2365,9 +2548,12 @@ function Observer.bindTouch()
 	Observer.disconnect(Observer.touchConn)
 	Observer.disconnect(Observer.childConn)
 	Observer.touchConn, Observer.childConn = nil, nil
-	local c, hrp = Core.char()
+	local c, hrp, hum = Core.char()
 	if hrp then
 		Observer.touchConn = hrp.Touched:Connect(Observer.onTouch)
+	end
+	if hum and hum.Died then
+		Observer.diedConn = hum.Died:Connect(Observer.onDeath)
 	end
 	if c then
 		Observer.childConn = c.ChildAdded:Connect(function(child)
@@ -2413,11 +2599,48 @@ function Observer.onAttack(tool)
 end
 
 -- The character's health dropped. Learn how much, and how near the nearest enemy was.
+-- The part that is most likely to have hurt the player: a recent touch, else the floor.
+function Observer.suspectPart()
+	local now = os.clock()
+	if Observer.lastHazardPart and now - Observer.lastHazardAt <= HAZARD_TOUCH then
+		return Observer.lastHazardPart
+	end
+	local _, hrp = Core.char()
+	return Hazard.floorPart(hrp)
+end
+
+-- A landing after a long fall: falls are not hazards.
+function Observer.afterFall()
+	return Observer.lastFall ~= nil and os.clock() - Observer.lastLandAt <= 0.5
+end
+
+-- The player died. A touched part (or the floor) is blamed, unless the death was a fall.
+function Observer.onDeath()
+	if not Observer.sess or Observer.afterFall() then
+		return
+	end
+	local part = Observer.suspectPart()
+	if part then
+		Hazard.recordDeath(Brain.ensurePlace(), Hazard.keyOf(part))
+		Observer.record("hurt", nil, { dmg = 0, near = -1, foe = "", hazard = Core.worldPath(part), died = true })
+	end
+end
+
 function Observer.onHurt(dmg)
 	if not Observer.sess then
 		return
 	end
 	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	-- No enemy near and no fall: the part under the player (or just touched) did it.
+	if not model and not Observer.afterFall() then
+		local _, _, hum = Core.char()
+		if not hum or hum.Health > 0 then
+			local part = Observer.suspectPart()
+			if part then
+				Hazard.recordHurt(Brain.ensurePlace(), Hazard.keyOf(part), dmg)
+			end
+		end
+	end
 	if model and dist then
 		local f = Observer.foeProfile(model.Name)
 		f.range = math.max(f.range, dist)
@@ -2547,6 +2770,8 @@ function Observer.onTouch(other)
 	if other.ClassName == "Terrain" then
 		return
 	end
+	Observer.lastHazardPart = other
+	Observer.lastHazardAt = os.clock()
 	local p = other.Position
 	if not p then
 		return
@@ -2568,6 +2793,9 @@ function Observer.onTouch(other)
 	})
 	if entry then
 		watch(entry, false, other)
+		if Observer.pending and Observer.pending.act == entry then
+			Observer.pending.touch = true
+		end
 	end
 end
 
@@ -2646,6 +2874,9 @@ function Observer.finishEffect()
 	}
 	if p.before.health and now.health and p.before.health ~= now.health then
 		effect.health = now.health - p.before.health
+	end
+	if p.touch and p.part and effect.health == nil then
+		Hazard.recordSafe(Brain.ensurePlace(), Hazard.keyOf(p.part))
 	end
 
 	-- The touched part: gone (picked up), hidden, opened (no longer collides), or moved (door).
@@ -2730,6 +2961,13 @@ function Observer.tick(dt)
 		local airborne = hum.FloorMaterial == Enum.Material.Air
 		if airborne and not Observer.wasAir then
 			watch(Observer.record("jump", hrp.Position), false)
+			Observer.airSince = os.clock()
+		end
+		if not airborne and Observer.wasAir and Observer.airSince then
+			-- Landed: remember whether that air time was a fall.
+			Observer.lastLandAt = os.clock()
+			Observer.lastFall = (os.clock() - Observer.airSince >= FALL_AIR) or nil
+			Observer.airSince = nil
 		end
 		Observer.wasAir = airborne
 	end
@@ -3076,6 +3314,7 @@ __factories["modules/route"] = function()
 
 local Core = __require("modules/core")
 local Brain = __require("modules/brain")
+local Hazard = __require("modules/hazard")
 
 local Route = {}
 
@@ -3145,6 +3384,17 @@ for dx = -2, 2 do
 	end
 end
 
+-- A walk from a to b is only safe if there is floor all the way (a gap shorter than a
+-- cell is still a gap). Checked every FLOOR_STEP studs. Environments without
+-- floorAlong (tests) are trusted.
+Route.FLOOR_STEP = 1.5
+function Route.floorAlong(env, a, b)
+	if not env.floorAlong then
+		return true
+	end
+	return env.floorAlong(a, b, Route.FLOOR_STEP)
+end
+
 local function groundAt(s, ix, iz)
 	local k = ix .. ":" .. iz
 	local v = s.cache[k]
@@ -3190,6 +3440,12 @@ local function rebuild(s, node)
 		cur = cur.parent
 	end
 	list[#list + 1] = { pos = s.goal, jump = false }
+	-- A jump lands on the next waypoint, so the walker must jump from the one before it.
+	for i = 2, #list do
+		if list[i].jump then
+			list[i - 1].launch = true
+		end
+	end
 	return list
 end
 
@@ -3205,9 +3461,9 @@ local function expand(s, cur)
 			local dist = flat(here, center)
 			local dy = ny - cur.y
 			local cost, jump
-			if o[3] and math.abs(dy) <= Route.STEP and env.clear(here, center) then
+			if o[3] and math.abs(dy) <= Route.STEP and env.clear(here, center) and Route.floorAlong(env, here, center) then
 				cost = dist
-			elseif o[3] and dy < -Route.STEP and dy >= -Route.DROP and env.clear(here, center) then
+			elseif o[3] and dy < -Route.STEP and dy >= -Route.DROP and env.clear(here, center) and Route.floorAlong(env, here, center) then
 				cost = dist + 2
 			elseif dy > Route.STEP and dy <= Route.JUMP_UP and dist <= Route.JUMP_RANGE and env.jumpClear(here, center) then
 				cost = dist * 1.6 + 4
@@ -3287,13 +3543,29 @@ function Route.worldEnv(exclude, refY)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { exclude }
+	local pl = Brain.isActive() and Brain.ensurePlace() or nil
 	local env = {}
 	function env.ground(x, z)
 		local r = workspace:Raycast(Vector3.new(x, refY + 40, z), Vector3.new(0, -80, 0), params)
 		if r and r.Normal and r.Normal.Y >= 0.6 then
+			-- Known killers are not standable: the planner must jump over them or go around.
+			if Hazard.verdict(pl, Hazard.keyOf(r.Instance)) == "deadly" then
+				return nil
+			end
 			return r.Position.Y
 		end
 		return nil
+	end
+	function env.floorAlong(a, b, step)
+		local d = flat(a, b)
+		local n = math.max(1, math.ceil(d / step))
+		for i = 1, n - 1 do
+			local t = i / n
+			if not env.ground(a.X + (b.X - a.X) * t, a.Z + (b.Z - a.Z) * t) then
+				return false
+			end
+		end
+		return true
 	end
 	function env.clear(a, b)
 		-- Two heights: knee and body. Any wall in between blocks the walk.
