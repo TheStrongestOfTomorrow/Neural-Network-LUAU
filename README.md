@@ -19,7 +19,51 @@ While observing, the brain records what you do and what it changes. Each action 
 
 Replay presses the same button again by its path, through `firesignal` on its click events, or a real mouse click if `firesignal` is missing. Keys replay through `VirtualInputManager`, but only in lend mode, since they move your real character. Buttons in our own panel and this script's hotkeys are never learned.
 
-Not learned yet: movement's effect on the world (touching parts, doors, pickups), and anything the game shows only in 3D.
+Touching world parts is learned too (see below). Moving platforms are learned from their samples: speed and direction. Replay walks ahead of a moving platform so you arrive where it will be. Not learned yet: timers.
+
+## Touching world parts
+
+While observing, every world part the character touches is recorded by its path (for example `Workspace/Coins/Coin1`) with its position. The same 0.6-second watch then records what touching it did:
+
+- **gone**: the part disappeared (a pickup)
+- **transparency** or **canCollide** changed (a door or a hidden part)
+- **moved**: the part moved, in studs (a moving door or platform)
+- the stats and panels that changed in the same window
+
+Replay walks the character to the part's current position, or to where it was if the part is gone, so the game's own `Touched` event fires. Your own body is never learned. A part touched again within 1.5 seconds is not learned twice.
+
+## Combat
+
+- **Swings:** every swing of your equipped tool is recorded with the nearest enemy (a Model with a Humanoid that is not a player). The effect window records how much that enemy's health dropped and whether it died.
+- **Damage taken:** each health drop is recorded with its size and how near the nearest enemy was. Damage is learned, never replayed.
+- **Replay (lend mode only):** the brain walks to the nearest living enemy within 15 studs, and swings the equipped tool only when one is in reach. Reach is at least 8 studs, and grows to the farthest distance the brain has seen that enemy hurt it from. Ghost mode never swings, because swings use the real tool.
+- **Enemy behavior:** every second the brain checks how each nearby enemy moves. Coming closer or backing off is recorded as a `foe` action, and the approach and retreat speeds are kept per brain.
+- **Cooldowns:** the gap between a tool's effective uses is learned per brain. Replay skips a use that would happen while the tool is still cooling down.
+- Other players' characters are never treated as enemies.
+
+## Training time (read this first)
+
+The AI copies what you recorded. It gets better the longer you train:
+
+- **Under 2 minutes:** it is just started. It copies what it saw, and a single session is copied exactly. The app warns you.
+- **2 to 10 minutes:** it is learning. With the Standard and Effective optimizers, each loop of a replay uses the next recorded session, so it does not copy one recording forever. Mixture of experts picks one expert's session by goal instead.
+- **10 minutes or more:** a solid base. Keep recording for more variety.
+
+The Home tab shows your total recorded time and this level. If confidence is still too low, **Clone (curious)** does not refuse: it explores the known map on its own while you train. Ghost and Lend still wait for confidence, so they never copy a recording the brain is not sure of.
+
+## Speed, thinking, and raycasts (Settings tab)
+
+- **🧠 Thinking (on by default):** the token budget that limits recording and saving, and the goal choices (which expert the Mixture of experts picks). Turn it **off** for faster play with no waiting and no deciding: recording is not budgeted, the goal stays "explore", and replay plays the plain standard session.
+- **⏩ Replay speed:** 1x, 2x, or 4x. Scales how fast a replay plays back, including cooldowns.
+- **👁 Raycasts:** how many rays vision uses. Type a number from 1 to 20 (the hard maximum), or use the + and − buttons. A slower device is capped by its perf tier: 20 rays on fast devices, 12 on mid, 6 on low, 3 on the lowest. The Settings page shows the cap your device allows.
+
+## Speed and lag
+
+- Proximity prompts are tracked by events when they appear and disappear, instead of a full workspace scan every few seconds.
+- RemoteEvents are refreshed once a minute.
+- The enemy list is cached and rebuilt only when the world changes or every half second.
+- A brain is written only when something changed (or every 5 minutes as a safety net). Idle brains cost nothing to save. "Save now" always writes.
+- Labels on the panel are updated only when their text changes.
 
 ## Brains
 
@@ -79,7 +123,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/TheStrongestOfTomorro
 
 Or paste the contents of `dist/AdaptAI.lua`. Edit `src/` only; the bundle is generated and CI publishes it as the `AdaptAI` artifact.
 
-Note: the `HttpGet` line only downloads the file. Once it runs, the script is offline and makes no HTTP requests. The URL points at this branch until the change is merged; after that, use the `main` path.
+Note: the `HttpGet` line only downloads the file. Once it runs, the script is offline and makes no HTTP requests. The URL points at `main`.
 
 ## Controls
 

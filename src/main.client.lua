@@ -31,6 +31,7 @@ local function init()
 	-- Settings + brain list only. No brain is loaded automatically.
 	local imported = Brain.init()
 	Perf.profile()
+	Sense.Scanner.init()
 	Core.Tokens.max = Core.Settings.tokens
 	Core.Tokens.cur = Core.Tokens.max -- start each session with a full token budget
 	UI.build()

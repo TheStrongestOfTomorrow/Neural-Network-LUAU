@@ -138,6 +138,9 @@ local function newData()
 		conf = { move = 0, ui = 0, seq = 0 },
 		totalActions = 0,
 		tune = copyTune(),
+		cooldowns = {}, -- key -> seconds between successful uses
+		platforms = {}, -- world path -> learned speed and direction
+		foes = {}, -- enemy name -> learned behavior
 		updated = os.time(),
 	}
 end
@@ -149,6 +152,9 @@ local function normalize(d)
 	d.mental = d.mental or {}
 	d.macros = d.macros or {}
 	d.known = d.known or {}
+	d.cooldowns = d.cooldowns or {}
+	d.platforms = d.platforms or {}
+	d.foes = d.foes or {}
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0
@@ -255,6 +261,15 @@ function Brain.loadSettings()
 	end
 	if type(s.tokens) == "number" then
 		Core.Settings.tokens = math.clamp(s.tokens, 100, 2000)
+	end
+	if type(s.thinking) == "boolean" then
+		Core.Settings.thinking = s.thinking
+	end
+	if type(s.speed) == "number" then
+		Core.Settings.speed = math.clamp(s.speed, 1, 4)
+	end
+	if type(s.rays) == "number" then
+		Core.Settings.rays = math.clamp(math.floor(s.rays), 1, Core.RAYS_MAX)
 	end
 	if type(s.keys) == "table" then
 		for k in pairs(Core.Settings.keys) do
@@ -424,7 +439,7 @@ function Brain.activate(id)
 		return false, "brain file is missing or damaged"
 	end
 	if Brain.isActive() then
-		Brain.save()
+		Brain.save(true)
 	end
 	Core.Brain = {
 		active = true,
@@ -437,13 +452,15 @@ function Brain.activate(id)
 		-- Totals are derived from the sessions, so never trust stored counters.
 		data = derived(raw.data),
 	}
+	Brain.clearSummaries()
+	Brain.touch()
 	return true
 end
 
 -- Save and deactivate. Nothing is learned until another brain is loaded.
 function Brain.unload()
 	if Brain.isActive() then
-		Brain.save()
+		Brain.save(true)
 	end
 	Core.Brain = blankActive()
 end
@@ -467,22 +484,53 @@ function Brain.ensurePlace()
 	return Core.Brain.data
 end
 
+-- Per-session summary, cached outside the saved data (weak keys, never written
+-- to JSON). A session only grows by appending, so its action count is a valid key.
+local sumCache = setmetatable({}, { __mode = "k" })
+
+local function summarize(s)
+	local acts = s.actions or {}
+	local n = #acts
+	local c = sumCache[s]
+	if c and c.n == n then
+		return c
+	end
+	c = { n = n, move = 0, ui = 0, known = {}, secs = 0 }
+	for _, a in ipairs(acts) do
+		local t = a.type
+		c.known[t] = true
+		if t == "move" or t == "crowd_move" or t == "curious_move" then
+			c.move += 1
+		elseif t == "ui_click" then
+			c.ui += 1
+		end
+	end
+	if n > 0 then
+		c.secs = acts[n].t or 0
+	end
+	sumCache[s] = c
+	return c
+end
+
+-- Forget cached summaries (after sessions are rewritten, e.g. by fine-tune).
+function Brain.clearSummaries()
+	sumCache = setmetatable({}, { __mode = "k" })
+end
+
 -- Confidence and known action types, recomputed from recorded sessions.
--- Confidence gates Clone and Ghost, so it must reflect real data.
+-- Confidence gates Clone and Ghost, so it must reflect real data. Cheap when
+-- nothing changed: each session's summary is reused.
 function Brain.recalc(pl)
 	pl = pl or Brain.ensurePlace()
 	local moveN, uiN, totalN = 0, 0, 0
 	local known = {}
 	for _, s in ipairs(pl.sess) do
-		for _, a in ipairs(s.actions or {}) do
-			totalN += 1
-			local t = a.type
+		local c = summarize(s)
+		totalN += c.n
+		moveN += c.move
+		uiN += c.ui
+		for t in pairs(c.known) do
 			known[t] = true
-			if t == "move" or t == "crowd_move" or t == "curious_move" then
-				moveN += 1
-			elseif t == "ui_click" then
-				uiN += 1
-			end
 		end
 	end
 	pl.known = known
@@ -495,9 +543,50 @@ function Brain.recalc(pl)
 	return pl.conf.seq
 end
 
+-- Training so far: total recorded seconds and session count, with a plain-words level.
+-- The AI copies what it recorded, so a short or single-session brain is worth a warning.
+local TRAIN_SHORT = 120 -- 2 minutes: the first useful result
+local TRAIN_GOOD = 600 -- 10 minutes: much better than a short session
+
+function Brain.training(pl)
+	pl = pl or Brain.ensurePlace()
+	local secs, nonEmpty = 0, 0
+	for _, s in ipairs(pl.sess) do
+		local c = summarize(s)
+		secs += c.secs
+		if c.n > 0 then
+			nonEmpty += 1
+		end
+	end
+	local level, msg
+	if nonEmpty == 0 then
+		level, msg = "none", "Nothing recorded yet. Press Observe and play."
+	elseif secs < TRAIN_SHORT then
+		level = "short"
+		msg = "Just started. The AI copies what it saw. 2 minutes gives a first result; 10 minutes is much better."
+	elseif secs < TRAIN_GOOD then
+		level = "learning"
+		msg = "Learning. The AI gets better the longer you train. 10 minutes is a solid base."
+	else
+		level = "trained"
+		msg = "Well trained. Keep recording for more variety."
+	end
+	if nonEmpty == 1 and level ~= "none" then
+		msg = msg .. " Only one session so far, so the AI repeats it."
+	end
+	return { secs = secs, sessions = nonEmpty, level = level, msg = msg }
+end
+
+-- Mark the brain as changed, so the next save writes it.
+Brain.rev = 0
+function Brain.touch()
+	Brain.rev += 1
+end
+
 -- Mental map: where the player has been (spatially hashed).
 function Brain.mark(pos, tag)
 	local pl = Brain.ensurePlace()
+	Brain.touch()
 	local k = Perf.spatialHash(pos)
 	local m = pl.mental[k]
 	if not m then
@@ -531,11 +620,35 @@ local function capMental(pl)
 	end
 end
 
--- Save the active brain. Does nothing when no brain is loaded.
-function Brain.save()
+Brain.SAVE_EVERY = 300 -- seconds: a full write even when nothing was marked changed
+local savedRev, savedAt, savedTune = -1, -1000, ""
+
+-- Tuning is a few values, so it is compared directly instead of relying on touch.
+local function tuneKey(t)
+	local keys = {}
+	for k in pairs(TUNE_DEFAULTS) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys)
+	local parts = {}
+	for _, k in ipairs(keys) do
+		parts[#parts + 1] = tostring(t and t[k])
+	end
+	return table.concat(parts, "|")
+end
+Brain.writes = 0 -- how many brain files were written this session (for tests and tuning)
+
+-- Save the active brain. Does nothing when no brain is loaded. Skips the write
+-- when nothing changed since the last save (see Brain.touch).
+function Brain.save(force)
 	local B = Core.Brain
 	if not B.active then
 		return false
+	end
+	local now = os.clock()
+	local tk = tuneKey(B.data.tune)
+	if not force and Brain.rev == savedRev and tk == savedTune and now - savedAt < Brain.SAVE_EVERY then
+		return true
 	end
 	local T = Core.Tokens
 	local pl = B.data
@@ -559,6 +672,8 @@ function Brain.save()
 	writeBrain(B)
 	upsertMeta(B)
 	saveIndex()
+	savedRev, savedAt, savedTune = Brain.rev, now, tk
+	Brain.writes += 1
 	return true
 end
 
@@ -581,6 +696,7 @@ function Brain.setTune(key, value)
 		return false
 	end
 	Core.Brain.data.tune[key] = value
+	Brain.touch()
 	return Brain.save()
 end
 
@@ -631,7 +747,9 @@ function Brain.finetune()
 		Optimize.compactMental(pl, 32)
 	end
 	capMental(pl)
-	Brain.save() -- recalculates every derived number
+	Brain.clearSummaries()
+	Brain.touch()
+	Brain.save(true) -- recalculates every derived number
 
 	return {
 		removedSessions = sessBefore - #pl.sess,
@@ -710,6 +828,7 @@ local function crowdTick(dt)
 							data = { x = pos.X, y = pos.Y, z = pos.Z },
 						}
 						Brain.mark(pos, "crowd_visited")
+						Brain.touch()
 						C.afk = 0
 					end
 				end
@@ -834,9 +953,15 @@ function C.start()
 		Core.toast("⚠️ Observe first!")
 		return false
 	end
-	if not Brain.gate(pl) then
-		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Observe more.", math.floor(pl.conf.seq), pl.tune.minConf))
-		return false
+	-- Low confidence does not block exploring: the clone wanders the known map and
+	-- learns, instead of copying a recording the brain is not yet sure of.
+	local exploring = not Brain.gate(pl)
+	if exploring then
+		Core.toast(string.format(
+			"🫥 Confidence %d%% is below %d%%: exploring on its own. Train longer for better copies.",
+			math.floor(pl.conf.seq),
+			pl.tune.minConf
+		))
 	end
 	Core.destroy(C.model)
 	C.model = Core.makeGhost("AdaptivityAI_Clone")
@@ -846,6 +971,7 @@ function C.start()
 	end
 	C.active = true
 	C.curious = true
+	C.exploring = exploring
 	C.sess = Core.newSession("curious")
 	C.stepIdx = 1
 	C.stuck = 0
@@ -939,7 +1065,7 @@ local function handle(text)
 		AI.paused = not AI.paused
 		Core.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
 	elseif cmd == "save" then
-		if Brain.save() then
+		if Brain.save(true) then
 			Core.toast("💾 Saved " .. Core.Brain.name)
 		else
 			Core.toast("⚠️ Load a brain first (Brains tab)")
@@ -1087,6 +1213,12 @@ Core.WM = {}
 Core.Settings = {
 	theme = "light",
 	tokens = 500,
+	-- Thinking: the token budget and goal decisions. Off = no budget, no goal choice.
+	thinking = true,
+	-- Replay speed multiplier (1, 2 or 4). Scales how fast a replay plays back.
+	speed = 1,
+	-- Raycasts used for vision. Clamped to Core.RAYS_MAX and to the perf tier cap.
+	rays = 5,
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
 }
 
@@ -1113,8 +1245,19 @@ function Core.tokensRegen(dt)
 	T.cur = math.min(T.max, T.cur + T.rate * dt)
 end
 
+-- Hard limits for user settings (also the typed-input limits in the UI).
+Core.RAYS_MAX = 20
+Core.SPEEDS = { 1, 2, 4 }
+
+function Core.thinking()
+	return Core.Settings.thinking ~= false
+end
+
 function Core.tokensSpend(n)
 	local T = Core.Tokens
+	if not Core.thinking() then
+		return true -- thinking off: recording is not budgeted
+	end
 	if T.cur < n then
 		return false
 	end
@@ -1425,6 +1568,103 @@ function Core.pressKey(name)
 	end)
 end
 
+-- "Workspace/Coins/Coin1" from the game root down to the instance.
+function Core.worldPath(inst)
+	local parts = {}
+	local cur = inst
+	while cur and cur ~= game do
+		table.insert(parts, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return table.concat(parts, "/")
+end
+
+-- The world instance at a path made by worldPath, or nil if it is gone.
+function Core.findWorld(path)
+	local segs = {}
+	for seg in string.gmatch(path or "", "[^/]+") do
+		table.insert(segs, seg)
+	end
+	if #segs == 0 then
+		return nil
+	end
+	local cur = workspace
+	for i, seg in ipairs(segs) do
+		if not (i == 1 and seg == "Workspace") then
+			cur = cur and cur:FindFirstChild(seg)
+		end
+	end
+	if cur == workspace then
+		return nil
+	end
+	return cur
+end
+
+-- Enemies: a Model with a Humanoid and a root part, not our character and not
+-- another player's character. The list is cached: rebuilt at most every
+-- FOE_REFRESH seconds, or sooner when the world changes (DescendantAdded/Removing).
+-- Scanning GetDescendants every frame is the slow pattern this avoids.
+local FOE_REFRESH = 0.5
+Core.foeCache = { list = {}, at = -math.huge }
+Core.foesDirty = true
+
+local function refreshFoes()
+	local now = os.clock()
+	if not Core.foesDirty and now - Core.foeCache.at < FOE_REFRESH then
+		return Core.foeCache.list
+	end
+	local me = Core.LocalPlayer.Character
+	local players = {}
+	for _, pl in ipairs(Core.Players:GetPlayers()) do
+		if pl.Character then
+			players[pl.Character] = true
+		end
+	end
+	local list = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Humanoid") then
+			local m = d.Parent
+			if m and m ~= me and not players[m] then
+				table.insert(list, d)
+			end
+		end
+	end
+	Core.foeCache = { list = list, at = now }
+	Core.foesDirty = false
+	return list
+end
+
+pcall(function()
+	workspace.DescendantAdded:Connect(function()
+		Core.foesDirty = true
+	end)
+	workspace.DescendantRemoving:Connect(function()
+		Core.foesDirty = true
+	end)
+end)
+
+-- The nearest living enemy within maxDist. Returns distance, model, humanoid, root part.
+function Core.nearestEnemy(maxDist)
+	local _, myHrp = Core.char()
+	if not myHrp then
+		return nil
+	end
+	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	for _, d in ipairs(refreshFoes()) do
+		if d.Health > 0 then
+			local m = d.Parent
+			local hrp = m and m:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local dist = (hrp.Position - myHrp.Position).Magnitude
+				if dist <= maxDist and (bestD == nil or dist < bestD) then
+					bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
+				end
+			end
+		end
+	end
+	return bestD, bestModel, bestHum, bestHrp
+end
+
 return Core
 end
 
@@ -1443,8 +1683,50 @@ local Optimize = __require("modules/optimize")
 local G = { model = nil, replay = nil, origSpeed = nil, loop = true }
 local AI = Core.AI
 local MIN_CONF = 25
+local LEAD = 0.6 -- seconds ahead to aim when walking to a moving platform
+local SWING_MIN = 8 -- studs: default swing reach
+local SWING_MAX = 20 -- studs: how far we look for an enemy to swing at
+
+-- The cooldown key of an action, matching the keys Observer learns cooldowns under.
+local function cooldownKey(a)
+	if a.type == "attack" then
+		return "tool:" .. ((a.data and a.data.tool) or "")
+	end
+	if a.type == "ui_click" and a.data then
+		return "ui:" .. (a.data.path or "")
+	end
+	return nil
+end
 
 local function apply(a)
+	if a.type == "hurt" then
+		-- Taking damage is learned, not replayed: the game decides when you are hit.
+		return
+	end
+	if a.type == "attack" then
+		-- Swings use the real tool, so they replay in lend mode only.
+		if AI.mode ~= "lend" then
+			return
+		end
+		local char = Core.LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local tool = char and char:FindFirstChildOfClass("Tool")
+		if not tool then
+			return
+		end
+		local dist, model, _, enemyHrp = Core.nearestEnemy(SWING_MAX)
+		local prof = model and Core.Brain.data.foes[model.Name]
+		local reach = math.max(SWING_MIN, prof and prof.range or 0)
+		if hum and enemyHrp then
+			hum:MoveTo(enemyHrp.Position)
+		end
+		if dist and dist <= reach then -- only swing when an enemy is in reach
+			pcall(function()
+				tool:Activate()
+			end)
+		end
+		return
+	end
 	if a.type == "key" then
 		-- Keys drive the real character, so they only replay in lend mode.
 		if AI.mode == "lend" and a.data and a.data.key then
@@ -1473,6 +1755,18 @@ local function apply(a)
 	if not hum then
 		return
 	end
+	if a.type == "touch" then
+		-- Walk to the part (or where it was) so the game's own Touched event fires.
+		local part = Core.findWorld(a.data.path)
+		local target = (part and part.Position) or Vector3.new(a.data.x, a.data.y, a.data.z)
+		local plat = part and Core.Brain.data.platforms[a.data.path]
+		if plat and plat.speed >= 0.5 then
+			-- A learned platform keeps moving: aim where it will be when we arrive.
+			target = target + Vector3.new(plat.dir.x, plat.dir.y, plat.dir.z) * (plat.speed * LEAD)
+		end
+		hum:MoveTo(target)
+		return
+	end
 	local target = Vector3.new(a.data.x, a.data.y, a.data.z)
 	if a.type == "move" or a.type == "sprint" then
 		local speed = a.type == "sprint" and 24 or 16
@@ -1497,10 +1791,14 @@ function G.start(mode)
 		Core.toast(string.format("⚠️ Confidence %d%% < %d%%. Train more.", math.floor(pl.conf.seq), pl.tune.minConf))
 		return false
 	end
-	local sess, expert = Optimize.selectSession(pl, Insight.goal)
+	local sess, expert = Optimize.selectSession(pl, Insight.goal, not Core.thinking())
 	if not sess or #sess.actions == 0 then
 		Core.toast(expert and ("⚠️ No " .. expert .. " actions learned yet") or "⚠️ Train AI first")
 		return false
+	end
+	local tr = Brain.training(pl)
+	if tr.level == "short" or tr.level == "none" or tr.sessions == 1 then
+		Core.toast("⚠️ " .. tr.msg .. " Clone (curious) explores on its own meanwhile.")
 	end
 	local _, _, hum = Core.char()
 	if mode == "lend" then
@@ -1516,7 +1814,24 @@ function G.start(mode)
 			return false
 		end
 	end
-	G.replay = { sess = sess, idx = 1, clock = 0 }
+	-- Without an expert gate, a looping replay rotates through the other sessions.
+	local pool = (not expert) and Optimize.rotation(pl) or nil
+	local pi = 1
+	for i, s2 in ipairs(pool or {}) do
+		if s2 == sess then
+			pi = i
+		end
+	end
+	G.replay = {
+		sess = sess,
+		idx = 1,
+		clock = 0,
+		last = {},
+		pool = pool,
+		pi = pi,
+		method = pl.tune.method,
+		tune = pl.tune,
+	}
 	AI.mode = mode
 	Core.toast(mode == "ghost" and "👻 Ghost replay ON" or "🤖 Lend ON (F to reclaim)")
 	return true
@@ -1564,15 +1879,29 @@ function G.tick(dt)
 		G.stop("⚠️ Empty replay")
 		return
 	end
-	R.clock += dt
+	R.clock += dt * math.clamp(Core.Settings.speed or 1, 1, 4)
 	while R.idx <= n and acts[R.idx].t <= R.clock do
-		apply(acts[R.idx])
+		local a = acts[R.idx]
+		local key = cooldownKey(a)
+		local cd = key and Core.Brain.data.cooldowns[key]
+		local last = R.last and key and R.last[key]
+		if not (cd and last and R.clock - last < cd) then
+			apply(a)
+			if key and R.last then
+				R.last[key] = R.clock
+			end
+		end
 		R.idx += 1
 	end
 	if R.idx > n then
 		if G.loop then
 			R.idx = 1
 			R.clock = 0
+			R.last = {} -- cooldown times belong to the previous loop's clock
+			if R.pool and #R.pool > 1 then
+				R.pi = R.pi % #R.pool + 1
+				R.sess = Optimize.prepare(R.pool[R.pi], R.method, R.tune)
+			end
 		else
 			G.stop("✅ Replay finished")
 		end
@@ -1593,7 +1922,7 @@ local Brain = __require("modules/brain")
 local Insight = { urgency = 0, goal = "explore", anomalies = {}, prev = nil }
 
 local WINDOW = 15
-local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", jump = "combat" }
+local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", touch = "interact", jump = "combat", attack = "combat", hurt = "escape", foe = "combat" }
 
 -- Called once per observed action (single funnel from the observer).
 function Insight.onAction(act)
@@ -1662,6 +1991,12 @@ function Insight.inferGoal()
 end
 
 function Insight.tick()
+	if not Core.thinking() then
+		-- Thinking off: no urgency and no goal choice. The goal stays "explore".
+		Insight.urgency = 0
+		Insight.goal = "explore"
+		return
+	end
 	Insight.updateUrgency()
 	Insight.inferGoal()
 end
@@ -1698,7 +2033,8 @@ end
 
 __factories["modules/observer"] = function()
 -- observer.lua
--- Learns from the local player: movement, sprints, jumps, and UI clicks.
+-- Learns from the local player: movement, sprints, jumps, keys, GUI presses,
+-- and the world parts the character touches (with what each one did).
 -- Every observed action goes through Observer.record, the single funnel.
 
 local Core = __require("modules/core")
@@ -1715,6 +2051,23 @@ local MOVE_MIN = 2 -- studs per sample that count as movement
 local SPRINT_SPEED = 20 -- studs per second that count as a sprint
 local EFFECT_WINDOW = 0.6 -- seconds after a press to watch what it changed
 local LIST_CAP = 8 -- max entries kept per effect list
+local TOUCH_COOLDOWN = 1.5 -- seconds before the same part is learned again
+local ENEMY_RANGE = 12 -- studs: how far an enemy counts as 'near' when attacking or hurt
+local FOE_SCAN = 1.0 -- seconds between enemy behavior scans (scanning every frame is slow)
+local STILL = 0.5 -- studs/s: closing or leaving slower than this counts as idle
+local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
+local MAX_TRACK = 8 -- moving parts sampled at once
+local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
+local COOLDOWN_MIN = 0.2 -- gaps shorter than this between effective uses are not cooldowns
+
+-- Weak keys: a part that is destroyed does not stay in memory here.
+Observer.lastTouch = setmetatable({}, { __mode = "k" })
+-- Touched parts sampled over time to learn their speed. part -> { last = Vector3 }
+Observer.tracks = setmetatable({}, { __mode = "k" })
+Observer.lastHit = {} -- effect key -> time of the last effective use
+Observer.foeAcc = 0
+Observer.foePrev = nil -- { model, dist } from the previous enemy scan
+Observer.foeState = nil
 
 function Observer.start()
 	if Observer.active then
@@ -1733,6 +2086,18 @@ function Observer.start()
 	if hrp then
 		Observer.lastPos = hrp.Position
 	end
+	Observer.bindTouch()
+	Observer.charConn = Core.LocalPlayer.CharacterAdded:Connect(function()
+		task.spawn(function()
+			local c = Core.LocalPlayer.Character
+			if c then
+				c:WaitForChild("HumanoidRootPart")
+			end
+			if Observer.active then
+				Observer.bindTouch()
+			end
+		end)
+	end)
 	Core.toast("👁 Observer ON (learning from you)")
 end
 
@@ -1746,6 +2111,11 @@ function Observer.stop()
 		AI.mode = "idle"
 	end
 	Observer.finishEffect()
+	Observer.disconnect(Observer.touchConn)
+	Observer.disconnect(Observer.childConn)
+	Observer.disconnect(Observer.toolConn)
+	Observer.disconnect(Observer.charConn)
+	Observer.touchConn, Observer.childConn, Observer.toolConn, Observer.charConn = nil, nil, nil, nil
 	local pl = Brain.ensurePlace()
 	if Observer.sess and #Observer.sess.actions > 2 then
 		table.insert(pl.sess, Observer.sess)
@@ -1775,6 +2145,7 @@ function Observer.record(act, pos, data)
 	if not d and pos then
 		d = { x = pos.X, y = pos.Y, z = pos.Z }
 	end
+	Brain.touch()
 	local entry = { type = act, t = os.clock() - s.start, data = d }
 	s.actions[#s.actions + 1] = entry
 	if act == "move" and pos then
@@ -1796,7 +2167,20 @@ end
 
 -- Start watching what an action does. Clicks and keys replace an open watch
 -- (they are rare); jumps wait for the open watch to finish (they are frequent).
-local function watch(entry, replace)
+-- A world part's state, for learning what touching it did.
+local function partState(part)
+	if not part then
+		return nil
+	end
+	return {
+		exists = part.Parent ~= nil,
+		transparency = part.Transparency,
+		canCollide = part.CanCollide,
+		pos = part.Position,
+	}
+end
+
+local function watch(entry, replace, part, key)
 	if Observer.pending and not replace then
 		return
 	end
@@ -1807,7 +2191,235 @@ local function watch(entry, replace)
 		before = snapshot(),
 		pos = hrp and hrp.Position or nil,
 		t0 = os.clock(),
+		part = part,
+		partBefore = partState(part),
+		key = key,
 	}
+end
+
+-- Did an effect change anything at all? Used to decide if a use "worked".
+local function hasChange(e)
+	return #e.opened + #e.closed + #e.changed + #e.remotes + #e.stats > 0
+		or e.moved > 0 or e.health ~= nil or e.enemyHealth ~= nil or e.part ~= nil or e.killed == true
+end
+
+function Observer.disconnect(conn)
+	if conn then
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+end
+
+-- Listen for the character touching things. Rebound after every respawn.
+function Observer.bindTouch()
+	Observer.disconnect(Observer.touchConn)
+	Observer.disconnect(Observer.childConn)
+	Observer.touchConn, Observer.childConn = nil, nil
+	local c, hrp = Core.char()
+	if hrp then
+		Observer.touchConn = hrp.Touched:Connect(Observer.onTouch)
+	end
+	if c then
+		Observer.childConn = c.ChildAdded:Connect(function(child)
+			if child:IsA("Tool") then
+				Observer.bindTool()
+			end
+		end)
+	end
+	Observer.bindTool()
+	Observer.lastHealth = nil
+end
+
+-- Listen for the equipped tool's Activated event (a swing or a use).
+function Observer.bindTool()
+	Observer.disconnect(Observer.toolConn)
+	Observer.toolConn = nil
+	local c = Core.char()
+	local tool = c and c:FindFirstChildOfClass("Tool")
+	if tool then
+		Observer.toolConn = tool.Activated:Connect(function()
+			Observer.onAttack(tool)
+		end)
+	end
+end
+
+-- The character swung or used its tool. Learn the nearest enemy and what the swing did.
+function Observer.onAttack(tool)
+	if not Observer.active or not Observer.sess then
+		return
+	end
+	local dist, model, enemyHum, enemyHrp = Core.nearestEnemy(ENEMY_RANGE)
+	local data = { tool = tool and tool.Name or "", dist = dist and math.floor(dist + 0.5) or -1 }
+	if enemyHrp then
+		data.target = Core.worldPath(model)
+		data.x, data.y, data.z = enemyHrp.Position.X, enemyHrp.Position.Y, enemyHrp.Position.Z
+	end
+	local entry = Observer.record("attack", nil, data)
+	if entry then
+		watch(entry, true, nil, "tool:" .. (tool and tool.Name or ""))
+		Observer.pending.enemy = enemyHum
+		Observer.pending.enemyBefore = enemyHum and enemyHum.Health or nil
+	end
+end
+
+-- The character's health dropped. Learn how much, and how near the nearest enemy was.
+function Observer.onHurt(dmg)
+	if not Observer.sess then
+		return
+	end
+	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	if model and dist then
+		local f = Observer.foeProfile(model.Name)
+		f.range = math.max(f.range, dist)
+		Brain.touch()
+	end
+	Observer.record("hurt", nil, {
+		dmg = math.floor(dmg + 0.5),
+		near = dist and math.floor(dist + 0.5) or -1,
+		foe = model and model.Name or "",
+	})
+end
+
+-- ===== Moving parts ==========================================================
+-- Speed comes from position samples over time (AssemblyLinearVelocity is not
+-- reliable for anchored parts that a script moves).
+
+function Observer.track(part)
+	if Observer.tracks[part] then
+		return
+	end
+	local n = 0
+	for _ in pairs(Observer.tracks) do
+		n += 1
+	end
+	if n < MAX_TRACK then
+		Observer.tracks[part] = { last = part.Position }
+	end
+end
+
+function Observer.samplePlatforms(step)
+	if step <= 0 then
+		return
+	end
+	for part, tr in pairs(Observer.tracks) do
+		if part.Parent == nil then
+			Observer.tracks[part] = nil
+		else
+			local now = part.Position
+			local d = now - tr.last
+			tr.last = now
+			Observer.learnPlatform(Core.worldPath(part), d, d.Magnitude / step)
+		end
+	end
+end
+
+-- Keep a platform's speed (EMA) and direction. Parts that never move are not stored.
+function Observer.learnPlatform(key, d, speed)
+	Brain.touch()
+	local plats = Core.Brain.data.platforms
+	local p = plats[key]
+	if not p then
+		if speed < STILL then
+			return
+		end
+		p = { speed = speed, dir = { x = 0, y = 0, z = 0 }, n = 0 }
+		plats[key] = p
+	else
+		p.speed = p.speed * (1 - LEARN_ALPHA) + speed * LEARN_ALPHA
+	end
+	if speed >= STILL then
+		local m = d.Magnitude
+		p.dir = { x = d.X / m, y = d.Y / m, z = d.Z / m }
+	end
+	p.n += 1
+end
+
+-- ===== Enemy behavior ========================================================
+-- Every FOE_SCAN seconds: is the nearest enemy approaching, retreating, or idle?
+-- Transitions are recorded as "foe" actions; each enemy's profile is kept by name.
+
+function Observer.foeProfile(name)
+	local foes = Core.Brain.data.foes
+	local f = foes[name]
+	if not f then
+		f = { approach = 0, retreat = 0, range = 0, n = 0 }
+		foes[name] = f
+	end
+	return f
+end
+
+function Observer.scanFoes(step)
+	Brain.touch()
+	local dist, model = Core.nearestEnemy(ENEMY_RANGE)
+	local prev = Observer.foePrev
+	Observer.foePrev = nil
+	if not model or not dist then
+		Observer.foeState = nil
+		return
+	end
+	Observer.foePrev = { model = model, dist = dist }
+	if not prev or prev.model ~= model then
+		return
+	end
+	local rate = (prev.dist - dist) / step -- studs per second, positive = closing in
+	local f = Observer.foeProfile(model.Name)
+	if rate > 0 then
+		f.approach = f.approach * (1 - LEARN_ALPHA) + rate * LEARN_ALPHA
+	else
+		f.retreat = f.retreat * (1 - LEARN_ALPHA) + (-rate) * LEARN_ALPHA
+	end
+	f.n += 1
+	local state = "idle"
+	if rate > STILL then
+		state = "approach"
+	elseif rate < -STILL then
+		state = "retreat"
+	end
+	if state ~= Observer.foeState and Observer.sess then
+		Observer.record("foe", nil, { name = model.Name, state = state, dist = math.floor(dist + 0.5) })
+	end
+	Observer.foeState = state
+end
+
+-- The character touched a world part. Its own parts and terrain are not learned.
+function Observer.onTouch(other)
+	if not Observer.active or not Observer.sess or not other then
+		return
+	end
+	local char = Core.LocalPlayer.Character
+	local cur = other
+	while cur do
+		if cur == char then
+			return
+		end
+		cur = cur.Parent
+	end
+	if other.ClassName == "Terrain" then
+		return
+	end
+	local p = other.Position
+	if not p then
+		return
+	end
+	local now = os.clock()
+	local last = Observer.lastTouch[other]
+	if last and now - last < TOUCH_COOLDOWN then
+		return
+	end
+	Observer.lastTouch[other] = now
+	Observer.track(other)
+	local entry = Observer.record("touch", nil, {
+		path = Core.worldPath(other),
+		name = other.Name,
+		class = other.ClassName,
+		x = p.X,
+		y = p.Y,
+		z = p.Z,
+	})
+	if entry then
+		watch(entry, false, other)
+	end
 end
 
 -- A GUI button was pressed: record it, then watch what it does.
@@ -1815,9 +2427,10 @@ function Observer.recordPress(btn)
 	if not Observer.sess then
 		return
 	end
-	local entry = Observer.record("ui_click", nil, { path = Core.instPath(btn), text = btn.Text or "" })
+	local path = Core.instPath(btn)
+	local entry = Observer.record("ui_click", nil, { path = path, text = btn.Text or "" })
 	if entry then
-		watch(entry, true)
+		watch(entry, true, nil, "ui:" .. path)
 	end
 end
 
@@ -1885,6 +2498,50 @@ function Observer.finishEffect()
 	if p.before.health and now.health and p.before.health ~= now.health then
 		effect.health = now.health - p.before.health
 	end
+
+	-- The touched part: gone (picked up), hidden, opened (no longer collides), or moved (door).
+	if p.part and p.partBefore then
+		local b, a = p.partBefore, partState(p.part)
+		local fx = {}
+		if b.exists and not a.exists then
+			fx.gone = true
+		end
+		if a.exists and b.transparency ~= a.transparency then
+			fx.transparency = tostring(b.transparency) .. " -> " .. tostring(a.transparency)
+		end
+		if b.canCollide ~= a.canCollide then
+			fx.canCollide = tostring(b.canCollide) .. " -> " .. tostring(a.canCollide)
+		end
+		if b.pos and a.pos then
+			local d = math.floor((a.pos - b.pos).Magnitude + 0.5)
+			if d > 0 then
+				fx.moved = d
+			end
+		end
+		if next(fx) ~= nil then
+			effect.part = fx
+		end
+	end
+	if p.enemy and p.enemyBefore then
+		local hp = p.enemy.Health
+		if hp ~= p.enemyBefore then
+			effect.enemyHealth = hp - p.enemyBefore
+		end
+		if hp <= 0 then
+			effect.killed = true
+		end
+	end
+	if p.key and hasChange(effect) then
+		local now = os.clock()
+		local last = Observer.lastHit[p.key]
+		local cds = Core.Brain.data and Core.Brain.data.cooldowns
+		if last and cds and now - last >= COOLDOWN_MIN then
+			local gap = now - last
+			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
+			Brain.touch()
+		end
+		Observer.lastHit[p.key] = now
+	end
 	p.act.data.effect = effect
 end
 
@@ -1899,7 +2556,14 @@ function Observer.tick(dt)
 	if Observer.acc < SAMPLE then
 		return
 	end
+	local step = Observer.acc
 	Observer.acc = 0
+	Observer.samplePlatforms(step)
+	Observer.foeAcc += step
+	if Observer.foeAcc >= FOE_SCAN then
+		Observer.scanFoes(Observer.foeAcc)
+		Observer.foeAcc = 0
+	end
 	local _, hrp, hum = Core.char()
 	if not hrp then
 		return
@@ -1919,6 +2583,13 @@ function Observer.tick(dt)
 			watch(Observer.record("jump", hrp.Position), false)
 		end
 		Observer.wasAir = airborne
+	end
+	if hum then
+		local h = hum.Health
+		if Observer.lastHealth and h < Observer.lastHealth then
+			Observer.onHurt(Observer.lastHealth - h)
+		end
+		Observer.lastHealth = h
 	end
 end
 
@@ -1954,7 +2625,7 @@ Optimize.METHODS = {
 	{
 		id = "moe",
 		name = "Mixture of experts",
-		desc = "Splits actions into movement, interact and explore experts. Each replay follows the expert that fits the current goal.",
+		desc = "Splits actions into movement, interact, explore and combat experts. Each replay follows the expert that fits the current goal.",
 	},
 	{
 		id = "compact",
@@ -1964,11 +2635,12 @@ Optimize.METHODS = {
 }
 
 -- Expert membership by action type. Order is fixed so ties resolve the same way.
-Optimize.EXPERT_ORDER = { "movement", "interact", "explore" }
+Optimize.EXPERT_ORDER = { "movement", "interact", "explore", "combat" }
 Optimize.EXPERTS = {
 	movement = { move = true, sprint = true, jump = true },
-	interact = { ui_click = true },
+	interact = { ui_click = true, touch = true },
 	explore = { curious_move = true, crowd_move = true },
+	combat = { attack = true, hurt = true, foe = true },
 }
 
 -- Which expert a goal asks for.
@@ -1976,7 +2648,7 @@ local GOAL_EXPERT = {
 	explore = "explore",
 	escape = "movement",
 	interact = "interact",
-	combat = "movement",
+	combat = "combat",
 	idle = "explore",
 }
 
@@ -2055,11 +2727,55 @@ local function longest(sessions)
 	return best
 end
 
+-- The session a replay plays, shaped by the method. "effective" keeps every
+-- stride-th action (timing is kept, so the replay lasts as long as the original).
+function Optimize.prepare(s, method, t)
+	if method ~= "effective" or not s then
+		return s
+	end
+	local budget = math.max(1, (t and t.budget) or 400)
+	local n = #s.actions
+	local stride = math.max(1, math.ceil(n / budget))
+	if stride <= 1 then
+		return s
+	end
+	local thin = {}
+	for i, a in ipairs(s.actions) do
+		if (i - 1) % stride == 0 then
+			table.insert(thin, a)
+		end
+	end
+	return { id = s.id, type = s.type, actions = thin }
+end
+
+-- Every non-empty session, longest first, up to the brain's kept limit. A replay
+-- that loops moves to the next one, so it does not copy a single recording forever.
+function Optimize.rotation(pl)
+	local list = {}
+	for _, s in ipairs(pl.sess) do
+		if #(s.actions or {}) >= 3 then
+			table.insert(list, s)
+		end
+	end
+	table.sort(list, function(a, b)
+		return #a.actions > #b.actions
+	end)
+	local limit = (pl.tune and pl.tune.maxSessions) or #list
+	while #list > limit do
+		table.remove(list)
+	end
+	return list
+end
+
 -- Pick what a replay should play. Returns the session (with `actions`) and,
 -- for moe, the expert that was chosen. Returns nil when there is nothing to play.
-function Optimize.selectSession(pl, goal)
+-- plain = true (thinking off) skips the expert gate and plays the standard choice.
+function Optimize.selectSession(pl, goal, plain)
 	local t = pl.tune or {}
 	local method = t.method or "standard"
+	if plain and method == "moe" then
+		method = "standard"
+	end
 	if #pl.sess == 0 then
 		return nil
 	end
@@ -2090,23 +2806,7 @@ function Optimize.selectSession(pl, goal)
 		return { id = best.id, type = best.type, expert = expert, weights = weights, actions = acts }, expert
 	end
 
-	local best = longest(pl.sess)
-	if method == "effective" and best then
-		local budget = math.max(1, t.budget or 400)
-		local n = #best.actions
-		local stride = math.max(1, math.ceil(n / budget))
-		if stride > 1 then
-			local thin = {}
-			for i, a in ipairs(best.actions) do
-				if (i - 1) % stride == 0 then
-					table.insert(thin, a)
-				end
-			end
-			-- Timing is kept, so the thinned replay runs for the same duration.
-			return { id = best.id, type = best.type, actions = thin }
-		end
-	end
-	return best
+	return Optimize.prepare(longest(pl.sess), method, t)
 end
 
 -- Clone targeting: score adjustment for a map cell.
@@ -2220,14 +2920,41 @@ __factories["modules/sense"] = function()
 -- the logic learner that records which triggers the player uses.
 
 local Core = __require("modules/core")
+local Perf = __require("modules/perf")
 local Learning = __require("modules/learning")
 
 local Sense = {}
 
 -- Vision: a fan of rays from the head, along the camera's look direction.
-local Vision = { range = 40, fov = 50, rays = 5, interval = 0.5, hits = {} }
+local Vision = { range = 40, fov = 50, interval = 0.5, hits = {} }
 local vparams = RaycastParams.new()
 vparams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- The most rays each perf tier allows. A slow device gets fewer, whatever the player typed.
+local TIER_RAY_CAP = { [1] = 20, [2] = 20, [3] = 12, [4] = 6, [5] = 3 }
+
+-- Rays the player asked for, limited to the hard maximum and the tier cap.
+function Vision.raysAllowed()
+	return math.min(Core.RAYS_MAX, TIER_RAY_CAP[Perf.tier] or 3)
+end
+
+function Vision.rays()
+	return math.clamp(Core.Settings.rays or 5, 1, Vision.raysAllowed())
+end
+
+-- Typed input from the UI. Returns ok, and the message or the rays now in use.
+function Vision.setRays(text)
+	local n = tonumber(text)
+	if not n or n ~= n then
+		return false, "Type a whole number from 1 to " .. Core.RAYS_MAX
+	end
+	n = math.floor(n)
+	if n < 1 or n > Core.RAYS_MAX then
+		return false, "Rays must be from 1 to " .. Core.RAYS_MAX
+	end
+	Core.Settings.rays = n
+	return true, Vision.rays()
+end
 
 function Vision.scan(origin, cf)
 	local char = Core.LocalPlayer.Character
@@ -2236,7 +2963,7 @@ function Vision.scan(origin, cf)
 	end
 	local hits = {}
 	local half = math.rad(Vision.fov / 2)
-	local n = Vision.rays
+	local n = Vision.rays()
 	for i = 0, n - 1 do
 		local a = -half
 		if n > 1 then
@@ -2252,28 +2979,51 @@ function Vision.scan(origin, cf)
 	return hits
 end
 
--- Scanner: finds proximity prompts and RemoteEvents, refreshed every 8 seconds.
-local Scanner = { prompts = {}, remotes = {}, lastScan = -100, interval = 8 }
+-- Scanner: proximity prompts are tracked by events (no per-interval workspace scan),
+-- RemoteEvents are refreshed once a minute.
+local Scanner = { prompts = {}, remotes = {}, lastRemotes = -100, remoteInterval = 60, ready = false }
 
-function Scanner.scan(force)
-	local now = os.clock()
-	if not force and now - Scanner.lastScan < Scanner.interval then
+local function trackPrompt(obj)
+	if obj:IsA("ProximityPrompt") then
+		Scanner.prompts[obj] = { action = obj.ActionText, hold = obj.HoldDuration, parent = obj.Parent }
+	end
+end
+
+-- Call once at startup. One full scan, then events keep the set up to date.
+function Scanner.init()
+	if Scanner.ready then
 		return
 	end
-	Scanner.lastScan = now
-	local prompts, remotes = {}, {}
+	Scanner.ready = true
 	for _, obj in ipairs(workspace:GetDescendants()) do
-		if obj:IsA("ProximityPrompt") then
-			prompts[obj] = { action = obj.ActionText, hold = obj.HoldDuration, parent = obj.Parent }
-		end
+		trackPrompt(obj)
 	end
+	workspace.DescendantAdded:Connect(trackPrompt)
+	workspace.DescendantRemoving:Connect(function(obj)
+		Scanner.prompts[obj] = nil
+	end)
+	Scanner.scanRemotes(true)
+end
+
+function Scanner.scanRemotes(force)
+	local now = os.clock()
+	if not force and now - Scanner.lastRemotes < Scanner.remoteInterval then
+		return
+	end
+	Scanner.lastRemotes = now
+	local remotes = {}
 	for _, obj in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
 		if obj:IsA("RemoteEvent") then
 			remotes[obj.Name] = obj
 		end
 	end
-	Scanner.prompts = prompts
 	Scanner.remotes = remotes
+end
+
+-- Called from the main loop. Cheap: remotes only change once a minute at most.
+function Scanner.scan(force)
+	Scanner.init()
+	Scanner.scanRemotes(force)
 end
 
 -- Logic learner: remembers which remotes and prompts the player triggers.
@@ -2426,6 +3176,7 @@ local Clone = __require("modules/clone")
 local Ghost = __require("modules/ghost")
 local Perf = __require("modules/perf")
 local Optimize = __require("modules/optimize")
+local Sense = __require("modules/sense")
 
 local UI = {
 	visible = true,
@@ -2784,6 +3535,42 @@ function UI.setCap(n)
 	UI.refresh()
 end
 
+function UI.toggleThinking()
+	Core.Settings.thinking = not Core.thinking()
+	Brain.saveSettings()
+	UI.toast(Core.thinking() and "🧠 Thinking ON" or "⚡ Thinking OFF: fast, no budget or goal choices")
+	UI.renderSettings()
+	UI.refresh()
+end
+
+-- Step the replay speed through 1x, 2x, 4x.
+function UI.cycleSpeed()
+	local nextSpeed = Core.SPEEDS[1]
+	for i, v in ipairs(Core.SPEEDS) do
+		if v == Core.Settings.speed then
+			nextSpeed = Core.SPEEDS[i % #Core.SPEEDS + 1]
+		end
+	end
+	Core.Settings.speed = nextSpeed
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+-- Typed or stepped ray count. Out-of-range input is refused with the limit.
+function UI.setRays(text)
+	local ok, info = Sense.Vision.setRays(text)
+	if not ok then
+		UI.toast("⚠️ " .. info)
+	else
+		local effective = Sense.Vision.rays()
+		if effective < Core.Settings.rays then
+			UI.toast(string.format("👁 Raycasts set to %d, but this device uses %d", Core.Settings.rays, effective))
+		end
+	end
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
 function UI.toggleTheme()
 	Core.Settings.theme = Theme.isDark and "light" or "dark"
 	Brain.saveSettings()
@@ -2797,6 +3584,7 @@ end
 local function buildHome(page)
 	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
 	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
+	UI.L.train = label(page, "", 30, Theme.c.warn, 10)
 	UI.L.stats = label(page, "", 14, Theme.c.txt, 11)
 	UI.L.perf = label(page, "", 14, Theme.c.dim, 10)
 
@@ -2840,7 +3628,7 @@ local function buildHome(page)
 		UI.refresh()
 	end))
 	track(UI.B.save.MouseButton1Click:Connect(function()
-		if Brain.save() then
+		if Brain.save(true) then
 			UI.toast("💾 Saved " .. Core.Brain.name)
 		else
 			UI.toast("⚠️ Load a brain first (Brains tab)")
@@ -2882,6 +3670,13 @@ local function buildSettings(page)
 	UI.B.theme = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(UI.B.theme.MouseButton1Click:Connect(UI.toggleTheme))
 
+	UI.B.thinking = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.thinking.MouseButton1Click:Connect(UI.toggleThinking))
+	label(page, "Thinking is the token budget and the goal choices. Turn it off for faster replay with no waiting or deciding.", 30, Theme.c.dim, 10)
+
+	UI.B.speed = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(UI.B.speed.MouseButton1Click:Connect(UI.cycleSpeed))
+
 	UI.L.cap = label(page, "", 16, Theme.c.txt, 12, true)
 	local row = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 28),
@@ -2897,6 +3692,39 @@ local function buildSettings(page)
 	end))
 	track(plus.MouseButton1Click:Connect(function()
 		UI.setCap(Core.Settings.tokens + 100)
+	end))
+
+	-- Raycasts: typed number, with steppers. The device tier can cap it lower.
+	UI.L.rays = label(page, "", 30, Theme.c.txt, 12, true)
+	local rrow = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local rminus = button(rrow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	rminus.Position = UDim2.new(0, 0, 0, 0)
+	local rplus = button(rrow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	rplus.Position = UDim2.new(1, -34, 0, 0)
+	UI.B.rayBox = new("TextBox", {
+		Size = UDim2.new(1, -78, 1, 0),
+		Position = UDim2.new(0, 38, 0, 0),
+		BackgroundColor3 = Theme.c.panel,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		PlaceholderText = "1-" .. Core.RAYS_MAX,
+		Text = "",
+		ClearTextOnFocus = false,
+		BorderSizePixel = 0,
+	}, rrow)
+	track(UI.B.rayBox.FocusLost:Connect(function()
+		UI.setRays(UI.B.rayBox.Text)
+	end))
+	track(rminus.MouseButton1Click:Connect(function()
+		UI.setRays(tostring(Core.Settings.rays - 1))
+	end))
+	track(rplus.MouseButton1Click:Connect(function()
+		UI.setRays(tostring(Core.Settings.rays + 1))
 	end))
 
 	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
@@ -2923,7 +3751,17 @@ function UI.renderSettings()
 		return
 	end
 	UI.B.theme.Text = Theme.isDark and "☀️ Switch to light theme" or "🌙 Switch to dark theme"
+	UI.B.thinking.Text = Core.thinking() and "🧠 Thinking: ON (token budget and goal choices)"
+		or "⚡ Thinking: OFF (fast, no budget, no goal choices)"
+	UI.B.speed.Text = "⏩ Replay speed: " .. Core.Settings.speed .. "x"
 	UI.L.cap.Text = "🪙 Token cap: " .. Core.Settings.tokens
+	UI.L.rays.Text = string.format(
+		"👁 Raycasts: %d (this device allows %d, max %d)",
+		Core.Settings.rays,
+		Sense.Vision.raysAllowed(),
+		Core.RAYS_MAX
+	)
+	UI.B.rayBox.Text = tostring(Core.Settings.rays)
 	local k = Core.Settings.keys
 	UI.L.keys.Text = string.format(
 		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
@@ -3311,6 +4149,13 @@ function UI.build()
 	UI.refresh()
 end
 
+-- Write a label only when its text changed (avoids needless GUI updates every second).
+local function setText(obj, text)
+	if obj.Text ~= text then
+		obj.Text = text
+	end
+end
+
 -- Live numbers. Called about once a second by the main loop.
 function UI.refresh()
 	if not UI.screen or not UI.L.mode then
@@ -3326,22 +4171,26 @@ function UI.refresh()
 	end
 
 	local mode = Clone.active and "clone" or AI.mode
-	L.mode.Text = (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or "")
+	setText(L.mode, (active and "" or "⚠ ") .. string.upper(mode) .. (AI.paused and "  ⏸ PAUSED" or ""))
 	L.mode.TextColor3 = modeColor(mode, active)
-	L.goal.Text = string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
-	L.stats.Text = string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0)
-	L.perf.Text = string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB())
+	L.goal.Text = Core.thinking() and string.format("Goal: %s · Urgency %d%%", Insight.goal, math.floor(Insight.urgency))
+		or "Thinking off: no goal choices"
+	local tr = Brain.training(pl)
+	local mins = math.floor(tr.secs / 60)
+	setText(L.train, string.format("🎓 Trained %dm %02ds over %d session(s). %s", mins, math.floor(tr.secs) % 60, tr.sessions, tr.msg))
+	setText(L.stats, string.format("Sessions %d · Actions %d", #pl.sess, pl.totalActions or 0))
+	setText(L.perf, string.format("Perf tier %d · %d FPS · %.0f MB", Perf.tier, math.floor(Perf.fps), Core.memMB()))
 
 	setBar("tok", T.cur / T.max * 100, string.format("%d/%d", math.floor(T.cur), T.max))
 	setBar("move", pl.conf.move)
 	setBar("ui", pl.conf.ui)
 	setBar("seq", pl.conf.seq)
 
-	B.observer.Text = Observer.active and "⏹ Stop observing" or "👁 Observe"
-	B.ghost.Text = AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay"
-	B.clone.Text = Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)"
-	B.lend.Text = AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend"
-	B.pause.Text = AI.paused and "▶ Resume" or "⏸ Pause"
+	setText(B.observer, Observer.active and "⏹ Stop observing" or "👁 Observe")
+	setText(B.ghost, AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay")
+	setText(B.clone, Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)")
+	setText(B.lend, AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend")
+	setText(B.pause, AI.paused and "▶ Resume" or "⏸ Pause")
 	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
 	end
@@ -3390,6 +4239,7 @@ local function init()
 	-- Settings + brain list only. No brain is loaded automatically.
 	local imported = Brain.init()
 	Perf.profile()
+	Sense.Scanner.init()
 	Core.Tokens.max = Core.Settings.tokens
 	Core.Tokens.cur = Core.Tokens.max -- start each session with a full token budget
 	UI.build()

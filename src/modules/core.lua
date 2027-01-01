@@ -37,6 +37,12 @@ Core.WM = {}
 Core.Settings = {
 	theme = "light",
 	tokens = 500,
+	-- Thinking: the token budget and goal decisions. Off = no budget, no goal choice.
+	thinking = true,
+	-- Replay speed multiplier (1, 2 or 4). Scales how fast a replay plays back.
+	speed = 1,
+	-- Raycasts used for vision. Clamped to Core.RAYS_MAX and to the perf tier cap.
+	rays = 5,
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
 }
 
@@ -63,8 +69,19 @@ function Core.tokensRegen(dt)
 	T.cur = math.min(T.max, T.cur + T.rate * dt)
 end
 
+-- Hard limits for user settings (also the typed-input limits in the UI).
+Core.RAYS_MAX = 20
+Core.SPEEDS = { 1, 2, 4 }
+
+function Core.thinking()
+	return Core.Settings.thinking ~= false
+end
+
 function Core.tokensSpend(n)
 	local T = Core.Tokens
+	if not Core.thinking() then
+		return true -- thinking off: recording is not budgeted
+	end
 	if T.cur < n then
 		return false
 	end
@@ -373,6 +390,103 @@ function Core.pressKey(name)
 			vim:SendKeyEvent(false, code, false, game)
 		end)
 	end)
+end
+
+-- "Workspace/Coins/Coin1" from the game root down to the instance.
+function Core.worldPath(inst)
+	local parts = {}
+	local cur = inst
+	while cur and cur ~= game do
+		table.insert(parts, 1, cur.Name)
+		cur = cur.Parent
+	end
+	return table.concat(parts, "/")
+end
+
+-- The world instance at a path made by worldPath, or nil if it is gone.
+function Core.findWorld(path)
+	local segs = {}
+	for seg in string.gmatch(path or "", "[^/]+") do
+		table.insert(segs, seg)
+	end
+	if #segs == 0 then
+		return nil
+	end
+	local cur = workspace
+	for i, seg in ipairs(segs) do
+		if not (i == 1 and seg == "Workspace") then
+			cur = cur and cur:FindFirstChild(seg)
+		end
+	end
+	if cur == workspace then
+		return nil
+	end
+	return cur
+end
+
+-- Enemies: a Model with a Humanoid and a root part, not our character and not
+-- another player's character. The list is cached: rebuilt at most every
+-- FOE_REFRESH seconds, or sooner when the world changes (DescendantAdded/Removing).
+-- Scanning GetDescendants every frame is the slow pattern this avoids.
+local FOE_REFRESH = 0.5
+Core.foeCache = { list = {}, at = -math.huge }
+Core.foesDirty = true
+
+local function refreshFoes()
+	local now = os.clock()
+	if not Core.foesDirty and now - Core.foeCache.at < FOE_REFRESH then
+		return Core.foeCache.list
+	end
+	local me = Core.LocalPlayer.Character
+	local players = {}
+	for _, pl in ipairs(Core.Players:GetPlayers()) do
+		if pl.Character then
+			players[pl.Character] = true
+		end
+	end
+	local list = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("Humanoid") then
+			local m = d.Parent
+			if m and m ~= me and not players[m] then
+				table.insert(list, d)
+			end
+		end
+	end
+	Core.foeCache = { list = list, at = now }
+	Core.foesDirty = false
+	return list
+end
+
+pcall(function()
+	workspace.DescendantAdded:Connect(function()
+		Core.foesDirty = true
+	end)
+	workspace.DescendantRemoving:Connect(function()
+		Core.foesDirty = true
+	end)
+end)
+
+-- The nearest living enemy within maxDist. Returns distance, model, humanoid, root part.
+function Core.nearestEnemy(maxDist)
+	local _, myHrp = Core.char()
+	if not myHrp then
+		return nil
+	end
+	local bestD, bestModel, bestHum, bestHrp = nil, nil, nil, nil
+	for _, d in ipairs(refreshFoes()) do
+		if d.Health > 0 then
+			local m = d.Parent
+			local hrp = m and m:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local dist = (hrp.Position - myHrp.Position).Magnitude
+				if dist <= maxDist and (bestD == nil or dist < bestD) then
+					bestD, bestModel, bestHum, bestHrp = dist, m, d, hrp
+				end
+			end
+		end
+	end
+	return bestD, bestModel, bestHum, bestHrp
 end
 
 return Core

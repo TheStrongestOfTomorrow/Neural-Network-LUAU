@@ -48,7 +48,7 @@ local function handle(text)
 		AI.paused = not AI.paused
 		Core.toast(AI.paused and "⏸ Paused" or "▶ Resumed")
 	elseif cmd == "save" then
-		if Brain.save() then
+		if Brain.save(true) then
 			Core.toast("💾 Saved " .. Core.Brain.name)
 		else
 			Core.toast("⚠️ Load a brain first (Brains tab)")

@@ -8,7 +8,7 @@ local Brain = require(script.Parent.brain)
 local Insight = { urgency = 0, goal = "explore", anomalies = {}, prev = nil }
 
 local WINDOW = 15
-local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", jump = "combat" }
+local GOAL_OF = { move = "explore", sprint = "escape", ui_click = "interact", touch = "interact", jump = "combat", attack = "combat", hurt = "escape", foe = "combat" }
 
 -- Called once per observed action (single funnel from the observer).
 function Insight.onAction(act)
@@ -77,6 +77,12 @@ function Insight.inferGoal()
 end
 
 function Insight.tick()
+	if not Core.thinking() then
+		-- Thinking off: no urgency and no goal choice. The goal stays "explore".
+		Insight.urgency = 0
+		Insight.goal = "explore"
+		return
+	end
 	Insight.updateUrgency()
 	Insight.inferGoal()
 end

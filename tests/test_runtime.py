@@ -99,6 +99,18 @@ class RuntimeTests(unittest.TestCase):
     def test_gui_press_learning_and_replay(self):
         self.run_scenario("ui_scenarios.lua")
 
+    def test_world_touch_learning_and_replay(self):
+        self.run_scenario("world_scenarios.lua")
+
+    def test_combat_learning_and_replay(self):
+        self.run_scenario("combat_scenarios.lua")
+
+    def test_platforms_cooldowns_and_enemy_behavior(self):
+        self.run_scenario("advanced_scenarios.lua")
+
+    def test_training_thinking_speed_and_raycasts(self):
+        self.run_scenario("training_scenarios.lua")
+
     def test_legacy_import(self):
         legacy = (RUNTIME / "legacy_fixture.json").read_text(encoding="utf-8")
         self.run_scenario("legacy_scenarios.lua", seed={"AdaptivityAI/brain_111.json": legacy})

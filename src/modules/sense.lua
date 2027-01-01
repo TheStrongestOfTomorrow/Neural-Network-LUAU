@@ -3,14 +3,41 @@
 -- the logic learner that records which triggers the player uses.
 
 local Core = require(script.Parent.core)
+local Perf = require(script.Parent.perf)
 local Learning = require(script.Parent.learning)
 
 local Sense = {}
 
 -- Vision: a fan of rays from the head, along the camera's look direction.
-local Vision = { range = 40, fov = 50, rays = 5, interval = 0.5, hits = {} }
+local Vision = { range = 40, fov = 50, interval = 0.5, hits = {} }
 local vparams = RaycastParams.new()
 vparams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- The most rays each perf tier allows. A slow device gets fewer, whatever the player typed.
+local TIER_RAY_CAP = { [1] = 20, [2] = 20, [3] = 12, [4] = 6, [5] = 3 }
+
+-- Rays the player asked for, limited to the hard maximum and the tier cap.
+function Vision.raysAllowed()
+	return math.min(Core.RAYS_MAX, TIER_RAY_CAP[Perf.tier] or 3)
+end
+
+function Vision.rays()
+	return math.clamp(Core.Settings.rays or 5, 1, Vision.raysAllowed())
+end
+
+-- Typed input from the UI. Returns ok, and the message or the rays now in use.
+function Vision.setRays(text)
+	local n = tonumber(text)
+	if not n or n ~= n then
+		return false, "Type a whole number from 1 to " .. Core.RAYS_MAX
+	end
+	n = math.floor(n)
+	if n < 1 or n > Core.RAYS_MAX then
+		return false, "Rays must be from 1 to " .. Core.RAYS_MAX
+	end
+	Core.Settings.rays = n
+	return true, Vision.rays()
+end
 
 function Vision.scan(origin, cf)
 	local char = Core.LocalPlayer.Character
@@ -19,7 +46,7 @@ function Vision.scan(origin, cf)
 	end
 	local hits = {}
 	local half = math.rad(Vision.fov / 2)
-	local n = Vision.rays
+	local n = Vision.rays()
 	for i = 0, n - 1 do
 		local a = -half
 		if n > 1 then
@@ -35,28 +62,51 @@ function Vision.scan(origin, cf)
 	return hits
 end
 
--- Scanner: finds proximity prompts and RemoteEvents, refreshed every 8 seconds.
-local Scanner = { prompts = {}, remotes = {}, lastScan = -100, interval = 8 }
+-- Scanner: proximity prompts are tracked by events (no per-interval workspace scan),
+-- RemoteEvents are refreshed once a minute.
+local Scanner = { prompts = {}, remotes = {}, lastRemotes = -100, remoteInterval = 60, ready = false }
 
-function Scanner.scan(force)
-	local now = os.clock()
-	if not force and now - Scanner.lastScan < Scanner.interval then
+local function trackPrompt(obj)
+	if obj:IsA("ProximityPrompt") then
+		Scanner.prompts[obj] = { action = obj.ActionText, hold = obj.HoldDuration, parent = obj.Parent }
+	end
+end
+
+-- Call once at startup. One full scan, then events keep the set up to date.
+function Scanner.init()
+	if Scanner.ready then
 		return
 	end
-	Scanner.lastScan = now
-	local prompts, remotes = {}, {}
+	Scanner.ready = true
 	for _, obj in ipairs(workspace:GetDescendants()) do
-		if obj:IsA("ProximityPrompt") then
-			prompts[obj] = { action = obj.ActionText, hold = obj.HoldDuration, parent = obj.Parent }
-		end
+		trackPrompt(obj)
 	end
+	workspace.DescendantAdded:Connect(trackPrompt)
+	workspace.DescendantRemoving:Connect(function(obj)
+		Scanner.prompts[obj] = nil
+	end)
+	Scanner.scanRemotes(true)
+end
+
+function Scanner.scanRemotes(force)
+	local now = os.clock()
+	if not force and now - Scanner.lastRemotes < Scanner.remoteInterval then
+		return
+	end
+	Scanner.lastRemotes = now
+	local remotes = {}
 	for _, obj in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
 		if obj:IsA("RemoteEvent") then
 			remotes[obj.Name] = obj
 		end
 	end
-	Scanner.prompts = prompts
 	Scanner.remotes = remotes
+end
+
+-- Called from the main loop. Cheap: remotes only change once a minute at most.
+function Scanner.scan(force)
+	Scanner.init()
+	Scanner.scanRemotes(force)
 end
 
 -- Logic learner: remembers which remotes and prompts the player triggers.
