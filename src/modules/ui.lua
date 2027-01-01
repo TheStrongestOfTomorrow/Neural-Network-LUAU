@@ -11,6 +11,7 @@ local Brain = require(script.Parent.brain)
 local Insight = require(script.Parent.insight)
 local Observer = require(script.Parent.observer)
 local Clone = require(script.Parent.clone)
+local Route = require(script.Parent.route)
 local Ghost = require(script.Parent.ghost)
 local Perf = require(script.Parent.perf)
 local Optimize = require(script.Parent.optimize)
@@ -445,6 +446,7 @@ local function buildHome(page)
 	UI.B.observer = button(grid, "👁 Observe", nil, Theme.c.ok)
 	UI.B.ghost = button(grid, "👻 Ghost replay", nil, Theme.c.acc)
 	UI.B.clone = button(grid, "🫥 Clone (curious)", nil, Theme.c.acc)
+	UI.B.route = button(grid, "📍 Set start", nil, Theme.c.warn)
 	UI.B.lend = button(grid, "🤖 Lend", nil, Theme.c.warn)
 	UI.B.save = button(grid, "💾 Save now", nil, Theme.c.brd)
 	UI.B.pause = button(grid, "⏸ Pause", nil, Theme.c.brd)
@@ -459,6 +461,11 @@ local function buildHome(page)
 	end))
 	track(UI.B.clone.MouseButton1Click:Connect(function()
 		Clone.toggle()
+		UI.refresh()
+	end))
+	track(UI.B.route.MouseButton1Click:Connect(function()
+		local ok, msg = Route.mark()
+		UI.toast(ok and msg or ("⚠️ " .. msg))
 		UI.refresh()
 	end))
 	track(UI.B.lend.MouseButton1Click:Connect(function()
@@ -565,6 +572,49 @@ local function buildSettings(page)
 		UI.setRays(tostring(Core.Settings.rays + 1))
 	end))
 
+	-- Curious clones at once: typed number, with steppers. The device tier caps it.
+	UI.L.clones = label(page, "", 30, Theme.c.txt, 12, true)
+	local crow = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local cminus = button(crow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	cminus.Position = UDim2.new(0, 0, 0, 0)
+	local cplus = button(crow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	cplus.Position = UDim2.new(1, -34, 0, 0)
+	UI.B.cloneBox = new("TextBox", {
+		Size = UDim2.new(1, -78, 1, 0),
+		Position = UDim2.new(0, 38, 0, 0),
+		BackgroundColor3 = Theme.c.panel,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		PlaceholderText = "1-" .. Core.CLONES_MAX,
+		Text = "",
+		ClearTextOnFocus = false,
+		BorderSizePixel = 0,
+	}, crow)
+	track(UI.B.cloneBox.FocusLost:Connect(function()
+		UI.setClones(UI.B.cloneBox.Text)
+	end))
+	track(cminus.MouseButton1Click:Connect(function()
+		UI.setClones(tostring(Core.Settings.clones - 1))
+	end))
+	track(cplus.MouseButton1Click:Connect(function()
+		UI.setClones(tostring(Core.Settings.clones + 1))
+	end))
+
+	-- One behavior button per clone, for the clones in use.
+	UI.cloneRows = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.cloneRows)
+	UI.cloneKey = ""
+
 	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
 
 	UI.B.unload = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.err)
@@ -584,6 +634,61 @@ local function buildSettings(page)
 	label(page, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
 end
 
+-- Typed or stepped clone count. Refused when out of range; capped by device tier.
+function UI.setClones(text)
+	local n = tonumber(text)
+	if not n or n ~= math.floor(n) or n < 1 or n > Core.CLONES_MAX then
+		UI.toast(string.format("⚠️ Clones must be a whole number from 1 to %d", Core.CLONES_MAX))
+	else
+		local cap = Clone.cap()
+		Core.Settings.clones = n
+		if n > cap then
+			Core.Settings.clones = cap
+			UI.toast(string.format("🫥 This device allows %d clone(s) at once", cap))
+		end
+	end
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+-- Cycle one clone slot's behavior: explore -> reach -> cautious.
+function UI.cycleBehavior(i)
+	local cur = Core.Settings.cloneBehaviors[i] or "explore"
+	local nextB = Route.BEHAVIORS[1]
+	for k, b in ipairs(Route.BEHAVIORS) do
+		if b == cur then
+			nextB = Route.BEHAVIORS[k % #Route.BEHAVIORS + 1]
+		end
+	end
+	Clone.setBehavior(i, nextB)
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+local function renderCloneRows()
+	local key = tostring(Core.Settings.clones)
+	for i = 1, Core.Settings.clones do
+		key = key .. "," .. (Core.Settings.cloneBehaviors[i] or "explore")
+	end
+	if key == UI.cloneKey then
+		return
+	end
+	UI.cloneKey = key
+	for _, child in ipairs(UI.cloneRows:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+	for i = 1, Core.Settings.clones do
+		local b = button(UI.cloneRows, "", UDim2.new(1, 0, 0, 28), Theme.c.acc)
+		b.LayoutOrder = i
+		b.Text = string.format("🫥 Clone %d: %s (tap to change)", i, Route.BEHAVIOR_NAME[Core.Settings.cloneBehaviors[i] or "explore"])
+		track(b.MouseButton1Click:Connect(function()
+			UI.cycleBehavior(i)
+		end))
+	end
+end
+
 function UI.renderSettings()
 	if not UI.B.theme then
 		return
@@ -600,6 +705,14 @@ function UI.renderSettings()
 		Core.RAYS_MAX
 	)
 	UI.B.rayBox.Text = tostring(Core.Settings.rays)
+	UI.L.clones.Text = string.format(
+		"🫥 Curious clones at once: %d (this device allows %d, max %d)",
+		Core.Settings.clones,
+		Clone.cap(),
+		Core.CLONES_MAX
+	)
+	UI.B.cloneBox.Text = tostring(Core.Settings.clones)
+	renderCloneRows()
 	local k = Core.Settings.keys
 	UI.L.keys.Text = string.format(
 		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
@@ -1028,8 +1141,10 @@ function UI.refresh()
 	setText(B.ghost, AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay")
 	setText(B.clone, Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)")
 	setText(B.lend, AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend")
+	local r = Route.get(pl)
+	setText(B.route, (r.start and r.goal) and "🧹 Clear route" or (r.start and "🏁 Set end here" or "📍 Set start here"))
 	setText(B.pause, AI.paused and "▶ Resume" or "⏸ Pause")
-	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
+	for _, key in ipairs({ "observer", "ghost", "clone", "route", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
 	end
 	if UI.page == "tune" then

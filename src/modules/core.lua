@@ -43,6 +43,9 @@ Core.Settings = {
 	speed = 1,
 	-- Raycasts used for vision. Clamped to Core.RAYS_MAX and to the perf tier cap.
 	rays = 5,
+	-- Curious clones spawned at once, and each clone slot's behavior (explore, reach, cautious).
+	clones = 1,
+	cloneBehaviors = { "explore" },
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
 }
 
@@ -71,6 +74,7 @@ end
 
 -- Hard limits for user settings (also the typed-input limits in the UI).
 Core.RAYS_MAX = 20
+Core.CLONES_MAX = 8
 Core.SPEEDS = { 1, 2, 4 }
 
 function Core.thinking()

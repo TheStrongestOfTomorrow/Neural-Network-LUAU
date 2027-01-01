@@ -155,6 +155,7 @@ local function normalize(d)
 	d.cooldowns = d.cooldowns or {}
 	d.platforms = d.platforms or {}
 	d.foes = d.foes or {}
+	d.route = d.route or {} -- { start = {x,y,z}, goal = {x,y,z} } set by the route marker
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0
@@ -267,6 +268,17 @@ function Brain.loadSettings()
 	end
 	if type(s.speed) == "number" then
 		Core.Settings.speed = math.clamp(s.speed, 1, 4)
+	end
+	if type(s.clones) == "number" then
+		Core.Settings.clones = math.clamp(math.floor(s.clones), 1, Core.CLONES_MAX)
+	end
+	if type(s.cloneBehaviors) == "table" then
+		for i = 1, Core.CLONES_MAX do
+			local b = s.cloneBehaviors[i]
+			if type(b) == "string" then
+				Core.Settings.cloneBehaviors[i] = b
+			end
+		end
 	end
 	if type(s.rays) == "number" then
 		Core.Settings.rays = math.clamp(math.floor(s.rays), 1, Core.RAYS_MAX)
@@ -764,27 +776,31 @@ end
 
 __factories["modules/clone"] = function()
 -- clone.lua
--- Curious clone: a ghost body that explores the places the player has been,
--- plus crowd observation (other players' movement feeds the mental map).
+-- Curious clones: ghost bodies that explore the places the player has been, or
+-- walk to a marked route's goal. Several clones run at once, each with its own
+-- behavior. Crowd observation (other players' movement) feeds the mental map.
+--
+-- Behaviors:
+--   explore   wanders to unvisited or well-spaced cells of the mental map
+--   reach     plans a raycast path to the marked goal, and stops when it arrives
+--   cautious  explores only ground the player has walked on at least twice
 
 local Core = __require("modules/core")
 local Brain = __require("modules/brain")
 local Perf = __require("modules/perf")
 local Learning = __require("modules/learning")
 local Optimize = __require("modules/optimize")
+local Route = __require("modules/route")
 
 local C = {
 	active = false,
 	curious = false,
-	model = nil,
-	sess = nil,
+	list = {}, -- one slot per clone
+	reached = 0, -- clones that reached a marked goal this run
+	crowdSess = nil,
 	afk = 0,
-	path = nil,
-	stepIdx = 1,
-	stuck = 0,
-	lastPos = Vector3.zero,
-	sampleAcc = 0,
 	trackers = {},
+	planCursor = 1,
 }
 
 local T = Core.Tokens
@@ -792,20 +808,31 @@ local AI = Core.AI
 local CROWD_MIN_DIST = 3
 local CROWD_AFK_FLUSH = 20
 local SAMPLE = 0.5
-local SPEED = { walk_fwd = 16, jump = 16, sprint = 24, crouch = 8, flee = 26 }
+local PLAN_EXPANSIONS = 4 -- planner expansions per frame, shared by all clones (raycasts are costly)
+local SPEED = 16
+local SLOT_SPACING = 2.5 -- studs between clones spawned at the same start point
 
-local function move(name, target)
-	local hum = C.model and C.model:FindFirstChildOfClass("Humanoid")
-	if not hum then
-		return
-	end
-	hum.WalkSpeed = SPEED[name] or 16
-	if target then
-		hum:MoveTo(target)
-	end
-	if name == "jump" then
-		hum.Jump = true
-	end
+-- Most clones a device tier allows (the typed setting is limited to this).
+local TIER_CLONE_CAP = { [1] = 8, [2] = 8, [3] = 4, [4] = 2, [5] = 1 }
+
+function C.cap()
+	return math.min(Core.CLONES_MAX, TIER_CLONE_CAP[Perf.tier] or 1)
+end
+
+function C.count()
+	return #C.list
+end
+
+local function behaviorOf(i)
+	return Core.Settings.cloneBehaviors[i] or "explore"
+end
+
+local function slotHrp(slot)
+	return slot.model and slot.model:FindFirstChild("HumanoidRootPart")
+end
+
+local function slotHum(slot)
+	return slot.model and slot.model:FindFirstChildOfClass("Humanoid")
 end
 
 -- Other players' movement, recorded as crowd_move.
@@ -821,10 +848,11 @@ local function crowdTick(dt)
 				elseif (h.Position - last).Magnitude > CROWD_MIN_DIST then
 					C.trackers[p.UserId] = h.Position
 					if Core.tokensSpend(T.cost.rec) then
+						C.crowdSess = C.crowdSess or Core.newSession("crowd")
 						local pos = h.Position
-						C.sess.actions[#C.sess.actions + 1] = {
+						C.crowdSess.actions[#C.crowdSess.actions + 1] = {
 							type = "crowd_move",
-							t = os.clock() - C.sess.start,
+							t = os.clock() - C.crowdSess.start,
 							data = { x = pos.X, y = pos.Y, z = pos.Z },
 						}
 						Brain.mark(pos, "crowd_visited")
@@ -836,24 +864,25 @@ local function crowdTick(dt)
 		end
 	end
 	-- Quiet for a while: bank the crowd session so it is not lost.
-	if C.afk > CROWD_AFK_FLUSH and #C.sess.actions > 5 then
-		table.insert(Brain.ensurePlace().sess, C.sess)
-		C.sess = Core.newSession("crowd")
+	if C.crowdSess and C.afk > CROWD_AFK_FLUSH and #C.crowdSess.actions > 5 then
+		table.insert(Brain.ensurePlace().sess, C.crowdSess)
+		C.crowdSess = nil
 		C.afk = 0
 		Brain.save()
 	end
 end
 
--- Pick a waypoint: prefer unvisited cells at a comfortable distance.
-local function pickTarget(hrp)
+-- Pick a waypoint for an exploring clone. "cautious" only takes well-walked cells.
+local function pickTarget(hrp, behavior)
 	local pl = Brain.ensurePlace()
 	local best, bestScore = nil, -math.huge
 	local near, far = Perf.lodBands.near, Perf.lodBands.far
 	for _, lm in pairs(pl.mental) do
 		local pos = Vector3.new(lm.x, lm.y, lm.z)
 		local dist = (hrp.Position - pos).Magnitude
-		if dist > near and dist < far then
-			local visits = lm.visits or 0
+		local visits = lm.visits or 0
+		local allowed = behavior ~= "cautious" or visits >= 2
+		if allowed and dist > near and dist < far then
 			local score = (lm.tag == "danger" and -50 or 0)
 				+ (lm.tag == "safe" and 10 or 0)
 				+ (visits < 3 and 30 or 0)
@@ -867,70 +896,130 @@ local function pickTarget(hrp)
 	return best or (hrp.CFrame.LookVector * 20 + hrp.Position)
 end
 
-local function makePath(from, to)
-	local ok, path = pcall(function()
-		local p = Core.Pathfinding:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
-		p:ComputeAsync(from, to)
-		return p
-	end)
-	if ok and path and path.Status == Enum.PathStatus.Success then
-		return path
+local function walkTo(slot, pos, jump)
+	local hum = slotHum(slot)
+	if not hum then
+		return
 	end
-	return nil
+	hum.WalkSpeed = SPEED
+	hum:MoveTo(pos)
+	if jump then
+		hum.Jump = true
+	end
 end
 
-local function stepCurious(dt)
-	local hrp = C.model and C.model:FindFirstChild("HumanoidRootPart")
-	if not hrp then
+-- Clone one step: choose a target, plan a raycast route (spread over frames),
+-- follow it, and sample the movement into this clone's own session.
+local function stepSlot(slot, dt, planning)
+	local hrp = slotHrp(slot)
+	if not hrp or slot.done then
+		return
+	end
+	local pl = Brain.ensurePlace()
+	local route = Route.get(pl)
+	local behavior = slot.behavior
+	if behavior == "reach" and not route.goal then
+		if not slot.noGoalWarned then
+			slot.noGoalWarned = true
+			Core.toast("⚠️ Clone has no goal yet: mark a start and an end with the route button. Exploring instead.")
+		end
+		behavior = "explore"
+	end
+
+	-- Arrived at the marked goal.
+	if behavior == "reach" and route.goal and Route.flat(hrp.Position, route.goal) < Route.REACH * 2 then
+		slot.done = true
+		slot.path = nil
+		slot.search = nil
+		C.reached += 1
+		Core.toast("🏁 A clone reached the goal")
 		return
 	end
 
-	-- Stuck detection: if barely moving for 1.5s, try a jump.
-	if (hrp.Position - C.lastPos).Magnitude < 0.5 then
-		C.stuck += dt
-		if C.stuck > 1.5 then
-			move("jump")
-			C.stuck = 0
+	-- Stuck while following a path: try a jump, then replan.
+	if slot.path and (hrp.Position - slot.lastPos).Magnitude < 0.5 then
+		slot.stuck += dt
+		if slot.stuck > 1.5 and slot.stuck < 2.5 then
+			local hum = slotHum(slot)
+			if hum then
+				hum.Jump = true
+			end
+		elseif slot.stuck >= 2.5 then
+			slot.stuck = 0
+			slot.path = nil
+			slot.search = nil
 		end
 	else
-		C.stuck = 0
-		C.lastPos = hrp.Position
+		slot.stuck = 0
+		slot.lastPos = hrp.Position
 	end
 
-	-- Replan when the current path is used up.
-	if not C.path or C.stepIdx > #C.path then
-		local target = pickTarget(hrp)
-		local path = makePath(hrp.Position, target)
-		if path then
-			C.path = path:GetWaypoints()
-			C.stepIdx = 2
-		else
-			C.path = { { Position = target } }
-			C.stepIdx = 1
+	-- Plan when there is no path left.
+	if not slot.path or slot.idx > #slot.path then
+		if not slot.search then
+			local target = (behavior == "reach" and route.goal) or pickTarget(hrp, behavior)
+			slot.target = target
+			slot.env = Route.worldEnv(slot.model, hrp.Position.Y)
+			slot.search = Route.newSearch(slot.env, hrp.Position, target)
+		end
+		if planning then
+			local st = Route.step(slot.search, PLAN_EXPANSIONS)
+			if st == "found" then
+				slot.path = slot.search.path
+				slot.idx = 2
+				slot.search = nil
+				slot.fails = 0
+			elseif st == "failed" then
+				slot.fails += 1
+				slot.search = nil
+				-- No raycast route: walk straight at the target instead of standing still.
+				slot.path = { { pos = slot.target, jump = false } }
+				slot.idx = 1
+				if behavior == "reach" and slot.fails == 3 then
+					Core.toast("⚠️ A clone cannot find a route to the goal yet. It keeps trying.")
+				end
+			end
 		end
 	end
 
-	local wp = C.path[C.stepIdx]
+	local wp = slot.path and slot.path[slot.idx]
 	if wp then
-		move("walk_fwd", wp.Position)
-		if (hrp.Position - wp.Position).Magnitude < 3 then
-			C.stepIdx += 1
+		walkTo(slot, wp.pos, wp.jump and hrp.Position.Y < wp.pos.Y - 1)
+		if Route.flat(hrp.Position, wp.pos) < Route.REACH then
+			slot.idx += 1
 		end
 	end
 
-	-- Sample curious movement at a steady cadence (not every frame).
-	C.sampleAcc += dt
-	if C.sampleAcc >= SAMPLE then
-		C.sampleAcc = 0
+	-- Sample movement at a steady cadence (not every frame), per clone.
+	slot.sampleAcc += dt
+	if slot.sampleAcc >= SAMPLE then
+		slot.sampleAcc = 0
 		if Core.tokensSpend(T.cost.rec) then
 			local pos = hrp.Position
-			C.sess.actions[#C.sess.actions + 1] = {
+			slot.sess.actions[#slot.sess.actions + 1] = {
 				type = "curious_move",
-				t = os.clock() - C.sess.start,
+				t = os.clock() - slot.sess.start,
 				data = { x = pos.X, y = pos.Y, z = pos.Z },
 			}
 		end
 	end
+end
+
+local function newSlot(model, i)
+	return {
+		model = model,
+		index = i,
+		behavior = behaviorOf(i),
+		sess = Core.newSession("curious"),
+		path = nil,
+		idx = 1,
+		search = nil,
+		stuck = 0,
+		lastPos = Vector3.zero,
+		sampleAcc = 0,
+		fails = 0,
+		done = false,
+	}
 end
 
 function C.tick(dt)
@@ -938,9 +1027,29 @@ function C.tick(dt)
 		return
 	end
 	crowdTick(dt)
-	if C.curious then
-		stepCurious(dt)
+	-- Planning budget is shared: one round-robin pass over the clones per frame.
+	local n = #C.list
+	for k = 0, n - 1 do
+		local idx = ((C.planCursor - 1 + k) % math.max(1, n)) + 1
+		local slot = C.list[idx]
+		if slot then
+			stepSlot(slot, dt, k == 0)
+		end
 	end
+	if n > 0 then
+		C.planCursor = C.planCursor % n + 1
+	end
+end
+
+-- Remove every clone, banking each one's session when it recorded something.
+local function removeAll()
+	for _, slot in ipairs(C.list) do
+		if #slot.sess.actions > 2 then
+			table.insert(Brain.ensurePlace().sess, slot.sess)
+		end
+		Core.destroy(slot.model)
+	end
+	C.list = {}
 end
 
 function C.start()
@@ -953,8 +1062,8 @@ function C.start()
 		Core.toast("⚠️ Observe first!")
 		return false
 	end
-	-- Low confidence does not block exploring: the clone wanders the known map and
-	-- learns, instead of copying a recording the brain is not yet sure of.
+	-- Low confidence does not block exploring: the clones wander the known map and
+	-- learn, instead of copying a recording the brain is not yet sure of.
 	local exploring = not Brain.gate(pl)
 	if exploring then
 		Core.toast(string.format(
@@ -963,23 +1072,61 @@ function C.start()
 			pl.tune.minConf
 		))
 	end
-	Core.destroy(C.model)
-	C.model = Core.makeGhost("AdaptivityAI_Clone")
-	if not C.model then
-		Core.toast("⚠️ No character to clone")
+	removeAll()
+	local want = math.min(Core.Settings.clones or 1, C.cap())
+	local route = Route.get(pl)
+	for i = 1, want do
+		local model = Core.makeGhost("AdaptivityAI_Clone" .. i)
+		if not model then
+			Core.toast("⚠️ No character to clone")
+			break
+		end
+		local slot = newSlot(model, i)
+		table.insert(C.list, slot)
+		local hrp = slotHrp(slot)
+		if route.start then
+			-- Spawn at the marked start point, spread out a little.
+			local offset = (i - 1) * SLOT_SPACING
+			local at = route.start + Vector3.new(offset, 0, 0)
+			model:PivotTo(CFrame.new(at))
+			if hrp then
+				slot.lastPos = at
+			end
+		elseif hrp then
+			slot.lastPos = hrp.Position
+		end
+	end
+	if #C.list == 0 then
 		return false
 	end
 	C.active = true
 	C.curious = true
 	C.exploring = exploring
-	C.sess = Core.newSession("curious")
-	C.stepIdx = 1
-	C.stuck = 0
-	C.path = nil
-	local hrp = C.model:FindFirstChild("HumanoidRootPart")
-	C.lastPos = hrp and hrp.Position or Vector3.zero
+	C.reached = 0
 	AI.mode = "curious_clone"
-	Core.toast("👻 Clone spawned | curious learning ON")
+	local note = route.start and (route.goal and " from the marked start" or " from the marked start (no goal yet)") or ""
+	Core.toast(string.format("👻 %d clone(s) spawned%s | curious learning ON", #C.list, note))
+	return true
+end
+
+-- Change one clone's behavior. Takes effect at once, even while clones run.
+function C.setBehavior(i, behavior)
+	local valid = false
+	for _, b in ipairs(Route.BEHAVIORS) do
+		valid = valid or b == behavior
+	end
+	if not valid then
+		return false
+	end
+	Core.Settings.cloneBehaviors[i] = behavior
+	local slot = C.list[i]
+	if slot then
+		slot.behavior = behavior
+		slot.path = nil
+		slot.search = nil
+		slot.done = false
+		slot.noGoalWarned = false
+	end
 	return true
 end
 
@@ -989,18 +1136,16 @@ function C.stop()
 	end
 	C.active = false
 	C.curious = false
-	C.path = nil
-	if C.sess and #C.sess.actions > 2 then
-		table.insert(Brain.ensurePlace().sess, C.sess)
+	removeAll()
+	if C.crowdSess and #C.crowdSess.actions > 2 then
+		table.insert(Brain.ensurePlace().sess, C.crowdSess)
 	end
-	C.sess = nil
-	Core.destroy(C.model)
-	C.model = nil
+	C.crowdSess = nil
 	if AI.mode == "curious_clone" then
 		AI.mode = "idle"
 	end
 	Brain.save()
-	Core.toast("🛑 Clone reclaimed")
+	Core.toast("🛑 Clones reclaimed")
 end
 
 function C.toggle()
@@ -1219,6 +1364,9 @@ Core.Settings = {
 	speed = 1,
 	-- Raycasts used for vision. Clamped to Core.RAYS_MAX and to the perf tier cap.
 	rays = 5,
+	-- Curious clones spawned at once, and each clone slot's behavior (explore, reach, cautious).
+	clones = 1,
+	cloneBehaviors = { "explore" },
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
 }
 
@@ -1247,6 +1395,7 @@ end
 
 -- Hard limits for user settings (also the typed-input limits in the UI).
 Core.RAYS_MAX = 20
+Core.CLONES_MAX = 8
 Core.SPEEDS = { 1, 2, 4 }
 
 function Core.thinking()
@@ -2914,6 +3063,309 @@ end
 return Perf
 end
 
+__factories["modules/route"] = function()
+-- route.lua
+-- Route markers (a start and an end per brain) and a raycast pathfinder for clones.
+--
+-- The planner is A* on a grid of cells. Walkability comes from an `env` with three
+-- functions, so the same search runs on real raycasts (Route.worldEnv) and on test grids:
+--   env.ground(x, z)     -> y of walkable floor in that column, or nil
+--   env.clear(a, b)      -> true if a body can walk straight from a to b
+--   env.jumpClear(a, b)  -> true if a jump arc from a to b is clear of walls
+-- The search is resumable (Route.step with a budget), so it spreads over frames.
+
+local Core = __require("modules/core")
+local Brain = __require("modules/brain")
+
+local Route = {}
+
+Route.CELL = 4 -- studs per grid cell
+Route.STEP = 3.5 -- walking up or down a height change up to this
+Route.DROP = 12 -- falling down this far is allowed (it is costly)
+Route.JUMP_UP = 7 -- a jump can gain this much height
+Route.JUMP_RANGE = 9 -- and cover this much ground
+Route.REACH = 2.5 -- studs: a waypoint counts as reached
+Route.MAX_EXPAND = 1500 -- expansions before a search gives up
+Route.BEHAVIORS = { "explore", "reach", "cautious" }
+Route.BEHAVIOR_NAME = { explore = "Explore", reach = "Reach goal", cautious = "Cautious" }
+
+local function flat(a, b)
+	local dx, dz = a.X - b.X, a.Z - b.Z
+	return math.sqrt(dx * dx + dz * dz)
+end
+Route.flat = flat
+
+-- ===== Binary heap (open list) ==============================================
+
+local function heapPush(h, node)
+	h.n += 1
+	local i = h.n
+	h[i] = node
+	while i > 1 do
+		local p = i // 2
+		if h[p].f <= h[i].f then
+			break
+		end
+		h[p], h[i] = h[i], h[p]
+		i = p
+	end
+end
+
+local function heapPop(h)
+	local top = h[1]
+	h[1] = h[h.n]
+	h[h.n] = nil
+	h.n -= 1
+	local i = 1
+	while true do
+		local l, r, m = i * 2, i * 2 + 1, i
+		if l <= h.n and h[l].f < h[m].f then
+			m = l
+		end
+		if r <= h.n and h[r].f < h[m].f then
+			m = r
+		end
+		if m == i then
+			break
+		end
+		h[m], h[i] = h[i], h[m]
+		i = m
+	end
+	return top
+end
+
+-- ===== Search ===============================================================
+
+local OFFSETS = {}
+for dx = -2, 2 do
+	for dz = -2, 2 do
+		if dx ~= 0 or dz ~= 0 then
+			OFFSETS[#OFFSETS + 1] = { dx, dz, math.max(math.abs(dx), math.abs(dz)) == 1 }
+		end
+	end
+end
+
+local function groundAt(s, ix, iz)
+	local k = ix .. ":" .. iz
+	local v = s.cache[k]
+	if v == nil then
+		local y = s.env.ground((ix + 0.5) * Route.CELL, (iz + 0.5) * Route.CELL)
+		v = y or false
+		s.cache[k] = v
+	end
+	return v or nil
+end
+
+-- Start a search from `from` (a floor-level or body position) to `to`.
+function Route.newSearch(env, from, to)
+	local s = {
+		env = env,
+		goal = to,
+		open = { n = 0 },
+		best = {},
+		cache = {},
+		closed = {},
+		expanded = 0,
+		status = "running",
+	}
+	local fy = env.ground(from.X, from.Z) or (from.Y - 3)
+	local start = { x = from.X, y = fy, z = from.Z, g = 0, f = flat(from, to), isStart = true, k = "start" }
+	s.best.start = start
+	heapPush(s.open, start)
+	return s
+end
+
+-- Nodes sit at cell centers, so "arrived" means within one cell of the goal. The exact
+-- goal is appended to the path as its last waypoint.
+local function arrived(s, node)
+	local goal = s.goal
+	return flat({ X = node.x, Z = node.z }, goal) <= Route.CELL and math.abs(node.y + 3 - goal.Y) <= Route.JUMP_UP
+end
+
+local function rebuild(s, node)
+	local list = {}
+	local cur = node
+	while cur do
+		table.insert(list, 1, { pos = Vector3.new(cur.x, cur.y + 3, cur.z), jump = cur.jump or false })
+		cur = cur.parent
+	end
+	list[#list + 1] = { pos = s.goal, jump = false }
+	return list
+end
+
+local function expand(s, cur)
+	local env = s.env
+	local here = Vector3.new(cur.x, cur.y, cur.z)
+	local cx, cz = math.floor(cur.x / Route.CELL), math.floor(cur.z / Route.CELL)
+	for _, o in ipairs(OFFSETS) do
+		local nx, nz = cx + o[1], cz + o[2]
+		local ny = groundAt(s, nx, nz)
+		if ny then
+			local center = Vector3.new((nx + 0.5) * Route.CELL, ny, (nz + 0.5) * Route.CELL)
+			local dist = flat(here, center)
+			local dy = ny - cur.y
+			local cost, jump
+			if o[3] and math.abs(dy) <= Route.STEP and env.clear(here, center) then
+				cost = dist
+			elseif o[3] and dy < -Route.STEP and dy >= -Route.DROP and env.clear(here, center) then
+				cost = dist + 2
+			elseif dy > Route.STEP and dy <= Route.JUMP_UP and dist <= Route.JUMP_RANGE and env.jumpClear(here, center) then
+				cost = dist * 1.6 + 4
+				jump = true
+			elseif not o[3] and math.abs(dy) <= Route.STEP and dist <= Route.JUMP_RANGE and env.jumpClear(here, center) then
+				-- A flat leap over a gap, within jump range.
+				cost = dist * 1.6 + 4
+				jump = true
+			end
+			if cost then
+				local k = nx .. ":" .. nz
+				local g = cur.g + cost
+				local prev = s.best[k]
+				if not prev or g < prev.g then
+					local node = {
+						x = center.X,
+						y = ny,
+						z = center.Z,
+						g = g,
+						f = g + flat(center, s.goal),
+						parent = cur,
+						jump = jump,
+						k = k,
+					}
+					s.best[k] = node
+					heapPush(s.open, node)
+				end
+			end
+		end
+	end
+end
+
+-- Advance the search by up to `budget` expansions. Returns "running", "found" or "failed".
+function Route.step(s, budget)
+	if s.status ~= "running" then
+		return s.status
+	end
+	local n = 0
+	while s.open.n > 0 and n < budget do
+		local cur = heapPop(s.open)
+		n += 1
+		if not s.closed[cur.k] then
+			s.closed[cur.k] = true
+			if arrived(s, cur) then
+				s.path = rebuild(s, cur)
+				s.status = "found"
+				return s.status
+			end
+			expand(s, cur)
+			s.expanded += 1
+			if s.expanded > Route.MAX_EXPAND then
+				s.status = "failed"
+				return s.status
+			end
+		end
+	end
+	if s.open.n == 0 then
+		s.status = "failed"
+	end
+	return s.status
+end
+
+-- Run a search to its end (used by tests and by code that can afford the time).
+function Route.run(env, from, to)
+	local s = Route.newSearch(env, from, to)
+	local st = "running"
+	while st == "running" do
+		st = Route.step(s, 200)
+	end
+	return st == "found" and s.path or nil, s
+end
+
+-- ===== Real world environment (raycasts) ====================================
+
+-- The env for one clone. `exclude` is the clone itself, so its own body is ignored.
+function Route.worldEnv(exclude, refY)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { exclude }
+	local env = {}
+	function env.ground(x, z)
+		local r = workspace:Raycast(Vector3.new(x, refY + 40, z), Vector3.new(0, -80, 0), params)
+		if r and r.Normal and r.Normal.Y >= 0.6 then
+			return r.Position.Y
+		end
+		return nil
+	end
+	function env.clear(a, b)
+		-- Two heights: knee and body. Any wall in between blocks the walk.
+		for _, h in ipairs({ 1.0, 2.8 }) do
+			local o = Vector3.new(a.X, a.Y + h, a.Z)
+			local target = Vector3.new(b.X, b.Y + h, b.Z)
+			if workspace:Raycast(o, target - o, params) then
+				return false
+			end
+		end
+		return true
+	end
+	function env.jumpClear(a, b)
+		local apex = Vector3.new((a.X + b.X) / 2, math.max(a.Y, b.Y) + Route.JUMP_UP * 0.8, (a.Z + b.Z) / 2)
+		return env.clear(a, apex) and env.clear(apex, b)
+	end
+	return env
+end
+
+-- ===== Markers ==============================================================
+
+local function toV(p)
+	return p and Vector3.new(p.x, p.y, p.z) or nil
+end
+
+-- The route of a brain as Vector3 points (nil when not set).
+function Route.get(pl)
+	local r = (pl and pl.route) or {}
+	return { start = toV(r.start), goal = toV(r.goal) }
+end
+
+-- One button, three presses: set start, set goal, clear.
+function Route.mark()
+	if not Brain.isActive() then
+		return false, "Load a brain first (Brains tab)"
+	end
+	local _, hrp = Core.char()
+	if not hrp then
+		return false, "No character to mark from"
+	end
+	local pl = Brain.ensurePlace()
+	pl.route = pl.route or {}
+	local p = hrp.Position
+	local msg
+	if not pl.route.start then
+		pl.route.start = { x = p.X, y = p.Y, z = p.Z }
+		msg = "📍 Start set here. Walk to the end and press again."
+	elseif not pl.route.goal then
+		pl.route.goal = { x = p.X, y = p.Y, z = p.Z }
+		msg = "🏁 Goal set here. Now call curious clones: they will try to reach it."
+	else
+		pl.route = {}
+		msg = "🧹 Route cleared"
+	end
+	Brain.touch()
+	Brain.save(true)
+	return true, msg
+end
+
+function Route.describe(pl)
+	local r = Route.get(pl)
+	if r.start and r.goal then
+		return "Route set: start and goal marked"
+	elseif r.start then
+		return "Start marked. Walk to the end and press the marker button again."
+	end
+	return "No route yet. Stand at the start and press the marker button."
+end
+
+return Route
+end
+
 __factories["modules/sense"] = function()
 -- sense.lua
 -- Perception: raycast vision, workspace scanner (prompts + remotes), and
@@ -3173,6 +3625,7 @@ local Brain = __require("modules/brain")
 local Insight = __require("modules/insight")
 local Observer = __require("modules/observer")
 local Clone = __require("modules/clone")
+local Route = __require("modules/route")
 local Ghost = __require("modules/ghost")
 local Perf = __require("modules/perf")
 local Optimize = __require("modules/optimize")
@@ -3607,6 +4060,7 @@ local function buildHome(page)
 	UI.B.observer = button(grid, "👁 Observe", nil, Theme.c.ok)
 	UI.B.ghost = button(grid, "👻 Ghost replay", nil, Theme.c.acc)
 	UI.B.clone = button(grid, "🫥 Clone (curious)", nil, Theme.c.acc)
+	UI.B.route = button(grid, "📍 Set start", nil, Theme.c.warn)
 	UI.B.lend = button(grid, "🤖 Lend", nil, Theme.c.warn)
 	UI.B.save = button(grid, "💾 Save now", nil, Theme.c.brd)
 	UI.B.pause = button(grid, "⏸ Pause", nil, Theme.c.brd)
@@ -3621,6 +4075,11 @@ local function buildHome(page)
 	end))
 	track(UI.B.clone.MouseButton1Click:Connect(function()
 		Clone.toggle()
+		UI.refresh()
+	end))
+	track(UI.B.route.MouseButton1Click:Connect(function()
+		local ok, msg = Route.mark()
+		UI.toast(ok and msg or ("⚠️ " .. msg))
 		UI.refresh()
 	end))
 	track(UI.B.lend.MouseButton1Click:Connect(function()
@@ -3727,6 +4186,49 @@ local function buildSettings(page)
 		UI.setRays(tostring(Core.Settings.rays + 1))
 	end))
 
+	-- Curious clones at once: typed number, with steppers. The device tier caps it.
+	UI.L.clones = label(page, "", 30, Theme.c.txt, 12, true)
+	local crow = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local cminus = button(crow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	cminus.Position = UDim2.new(0, 0, 0, 0)
+	local cplus = button(crow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
+	cplus.Position = UDim2.new(1, -34, 0, 0)
+	UI.B.cloneBox = new("TextBox", {
+		Size = UDim2.new(1, -78, 1, 0),
+		Position = UDim2.new(0, 38, 0, 0),
+		BackgroundColor3 = Theme.c.panel,
+		TextColor3 = Theme.c.txt,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		PlaceholderText = "1-" .. Core.CLONES_MAX,
+		Text = "",
+		ClearTextOnFocus = false,
+		BorderSizePixel = 0,
+	}, crow)
+	track(UI.B.cloneBox.FocusLost:Connect(function()
+		UI.setClones(UI.B.cloneBox.Text)
+	end))
+	track(cminus.MouseButton1Click:Connect(function()
+		UI.setClones(tostring(Core.Settings.clones - 1))
+	end))
+	track(cplus.MouseButton1Click:Connect(function()
+		UI.setClones(tostring(Core.Settings.clones + 1))
+	end))
+
+	-- One behavior button per clone, for the clones in use.
+	UI.cloneRows = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.cloneRows)
+	UI.cloneKey = ""
+
 	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
 
 	UI.B.unload = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.err)
@@ -3746,6 +4248,61 @@ local function buildSettings(page)
 	label(page, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
 end
 
+-- Typed or stepped clone count. Refused when out of range; capped by device tier.
+function UI.setClones(text)
+	local n = tonumber(text)
+	if not n or n ~= math.floor(n) or n < 1 or n > Core.CLONES_MAX then
+		UI.toast(string.format("⚠️ Clones must be a whole number from 1 to %d", Core.CLONES_MAX))
+	else
+		local cap = Clone.cap()
+		Core.Settings.clones = n
+		if n > cap then
+			Core.Settings.clones = cap
+			UI.toast(string.format("🫥 This device allows %d clone(s) at once", cap))
+		end
+	end
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+-- Cycle one clone slot's behavior: explore -> reach -> cautious.
+function UI.cycleBehavior(i)
+	local cur = Core.Settings.cloneBehaviors[i] or "explore"
+	local nextB = Route.BEHAVIORS[1]
+	for k, b in ipairs(Route.BEHAVIORS) do
+		if b == cur then
+			nextB = Route.BEHAVIORS[k % #Route.BEHAVIORS + 1]
+		end
+	end
+	Clone.setBehavior(i, nextB)
+	Brain.saveSettings()
+	UI.renderSettings()
+end
+
+local function renderCloneRows()
+	local key = tostring(Core.Settings.clones)
+	for i = 1, Core.Settings.clones do
+		key = key .. "," .. (Core.Settings.cloneBehaviors[i] or "explore")
+	end
+	if key == UI.cloneKey then
+		return
+	end
+	UI.cloneKey = key
+	for _, child in ipairs(UI.cloneRows:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+	for i = 1, Core.Settings.clones do
+		local b = button(UI.cloneRows, "", UDim2.new(1, 0, 0, 28), Theme.c.acc)
+		b.LayoutOrder = i
+		b.Text = string.format("🫥 Clone %d: %s (tap to change)", i, Route.BEHAVIOR_NAME[Core.Settings.cloneBehaviors[i] or "explore"])
+		track(b.MouseButton1Click:Connect(function()
+			UI.cycleBehavior(i)
+		end))
+	end
+end
+
 function UI.renderSettings()
 	if not UI.B.theme then
 		return
@@ -3762,6 +4319,14 @@ function UI.renderSettings()
 		Core.RAYS_MAX
 	)
 	UI.B.rayBox.Text = tostring(Core.Settings.rays)
+	UI.L.clones.Text = string.format(
+		"🫥 Curious clones at once: %d (this device allows %d, max %d)",
+		Core.Settings.clones,
+		Clone.cap(),
+		Core.CLONES_MAX
+	)
+	UI.B.cloneBox.Text = tostring(Core.Settings.clones)
+	renderCloneRows()
 	local k = Core.Settings.keys
 	UI.L.keys.Text = string.format(
 		"Keys: observe %s · ghost %s · clone %s · reclaim %s · panel %s\n(edit in AdaptivityAI/settings.json)",
@@ -4190,8 +4755,10 @@ function UI.refresh()
 	setText(B.ghost, AI.mode == "ghost" and "⏹ Stop ghost" or "👻 Ghost replay")
 	setText(B.clone, Clone.active and "⏹ Stop clone" or "🫥 Clone (curious)")
 	setText(B.lend, AI.mode == "lend" and "🛑 Reclaim" or "🤖 Lend")
+	local r = Route.get(pl)
+	setText(B.route, (r.start and r.goal) and "🧹 Clear route" or (r.start and "🏁 Set end here" or "📍 Set start here"))
 	setText(B.pause, AI.paused and "▶ Resume" or "⏸ Pause")
-	for _, key in ipairs({ "observer", "ghost", "clone", "lend", "save", "pause" }) do
+	for _, key in ipairs({ "observer", "ghost", "clone", "route", "lend", "save", "pause" }) do
 		B[key].BackgroundTransparency = active and 0 or 0.45
 	end
 	if UI.page == "tune" then

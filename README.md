@@ -57,6 +57,19 @@ The Home tab shows your total recorded time and this level. If confidence is sti
 - **⏩ Replay speed:** 1x, 2x, or 4x. Scales how fast a replay plays back, including cooldowns.
 - **👁 Raycasts:** how many rays vision uses. Type a number from 1 to 20 (the hard maximum), or use the + and − buttons. A slower device is capped by its perf tier: 20 rays on fast devices, 12 on mid, 6 on low, 3 on the lowest. The Settings page shows the cap your device allows.
 
+## Route markers and curious clones (Home and Settings)
+
+- **📍 Route marker (Home):** one button, three presses. Stand at the start and press it to set the **start**. Walk to the end and press it again to set the **goal**. A third press clears the route. The route is saved with the brain, for this place only.
+- **🫥 Curious clones (Settings):** how many clones run at once, typed from 1 to 8 or set with + and −. Your device caps it: 8 on fast devices, 4 on mid, 2 on low, 1 on the lowest.
+- **Each clone has its own behavior** (tap its button to change it):
+  - **Explore:** wanders to places it has not visited, or that are well spaced from others.
+  - **Reach goal:** plans a route to the marked goal and stops when it arrives. With no goal marked it explores and tells you.
+  - **Cautious:** explores only ground the player has walked on at least twice.
+- **Pathfinding uses raycasts:** a clone checks the floor under each grid cell, walls between cells, and whether a jump clears a one-cell gap or a ledge. It plans a few steps per frame, shared by all clones, so it does not freeze the game. If no route is found, the clone tries to walk straight at its target and keeps trying.
+- Clones spawn at the marked start, spread a little apart. Low confidence no longer blocks exploring: clones wander the known map and learn from it.
+
+Known limits: the planner cannot see moving platforms, kill bricks, locked doors, or timed obstacles. Those are still open in the roadmap.
+
 ## Speed and lag
 
 - Proximity prompts are tracked by events when they appear and disappear, instead of a full workspace scan every few seconds.
@@ -93,7 +106,8 @@ src/modules/learning.lua   quadratic reinforce / confidence / spatial math
 src/modules/brain.lua      per-place persistence, confidence recalculation, mental map
 src/modules/observer.lua   learns movement, sprints, jumps, keys, and GUI button presses with their effects
 src/modules/insight.lua    macros (action bigrams), novelty anomalies, urgency, goals
-src/modules/clone.lua      curious clone: explores known places, learns crowd movement
+src/modules/clone.lua      curious clones: explore, or reach the marked goal; learns crowd movement
+src/modules/route.lua      route markers and the raycast A* pathfinder
 src/modules/ghost.lua      confidence-gated replay: ghost body or Lend (your character)
 src/modules/sense.lua      raycast vision, workspace scanner, trigger learner
 src/modules/theme.lua      light / dark palettes

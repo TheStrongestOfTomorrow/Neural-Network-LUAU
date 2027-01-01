@@ -138,6 +138,7 @@ local function normalize(d)
 	d.cooldowns = d.cooldowns or {}
 	d.platforms = d.platforms or {}
 	d.foes = d.foes or {}
+	d.route = d.route or {} -- { start = {x,y,z}, goal = {x,y,z} } set by the route marker
 	d.conf = d.conf or {}
 	d.conf.move = d.conf.move or 0
 	d.conf.ui = d.conf.ui or 0
@@ -250,6 +251,17 @@ function Brain.loadSettings()
 	end
 	if type(s.speed) == "number" then
 		Core.Settings.speed = math.clamp(s.speed, 1, 4)
+	end
+	if type(s.clones) == "number" then
+		Core.Settings.clones = math.clamp(math.floor(s.clones), 1, Core.CLONES_MAX)
+	end
+	if type(s.cloneBehaviors) == "table" then
+		for i = 1, Core.CLONES_MAX do
+			local b = s.cloneBehaviors[i]
+			if type(b) == "string" then
+				Core.Settings.cloneBehaviors[i] = b
+			end
+		end
 	end
 	if type(s.rays) == "number" then
 		Core.Settings.rays = math.clamp(math.floor(s.rays), 1, Core.RAYS_MAX)
