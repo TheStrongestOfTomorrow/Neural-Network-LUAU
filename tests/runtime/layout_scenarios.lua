@@ -40,4 +40,11 @@ check(UI.visible == false and UI.mini.Visible == true, "the panel closes and the
 UI.toggle()
 check(UI.visible == true and UI.mini.Visible == false, "the panel opens again and the 🧠 button hides")
 
+-- A screen that shrinks (phone rotated) pulls the 🧠 button back on screen.
+UI.miniPos = { 5000, 5000 }
+UI.mini.Position = UDim2.fromOffset(5000, 5000)
+UI.fitMini()
+check(UI.mini.Position.X.Offset < 5000 and UI.mini.Position.Y.Offset < 5000, "the 🧠 button is pulled back on screen after a screen change")
+check(UI.miniPos ~= nil, "the pulled-back position is remembered")
+
 print("ALL LAYOUT SCENARIOS PASSED")

@@ -154,6 +154,15 @@ game or a real executor. Only the user's testing can do that.
 - Still open: enemy learning (held until the user reports testing), a full UI redesign, and the
   token design question for ghost replay (see the handoff from the earlier session).
 
+### Session: branch arena/faeecf0c (screen changes)
+
+- The panel and the 🧠 button are re-fitted when the screen size changes (phone rotation, window
+  resize): `UI.fit` and new `UI.fitMini`, hooked to `CurrentCamera:GetPropertyChangedSignal("ViewportSize")`.
+  The hook is wrapped in pcall, so a missing signal in a test environment does not break the UI.
+- Test: `tests/runtime/layout_scenarios.lua` checks that an off-screen button is pulled back.
+- Still open: enemy learning (held until the user reports testing), full UI redesign, the ghost-replay
+  token question, and the lend failure cause (needs the user's toast or log text).
+
 ## Next tasks (in order)
 
 1. **Live test of routes, gaps, launch jumps, hazards, token drain, and lend** (user's report blocks next work) on a real game (kill bricks, spikes): mark start and goal, run Reach goal with
