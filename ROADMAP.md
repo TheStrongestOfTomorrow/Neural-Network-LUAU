@@ -94,13 +94,13 @@ Update it when a phase finishes.
 - ⬜ First-run setup panel: explain what the brain is learning and why replay waits for confidence.
 - ⬜ Brain import and export as a plain JSON file, so users can share brains without a server.
 - ⬜ Clearer per-game brain names, taken from the game's name where the executor exposes it.
-- ⬜ Keyboard shortcut to toggle the panel.
-- ⬜ Mobile layout check, since many executor users play on phones.
+- ✅ Keyboard shortcut to toggle the panel (J by default; set in `settings.json`).
+- ✅ Mobile layout: the 🧠 button moves by touch, the panel fits the screen and follows rotation, and controls are finger-sized on touch. Checked by tests, not yet on a phone; a phone check is still needed.
 
 ## Phase 5: Repository and release hygiene
 
 - ✅ Merged `arena/b4beafc2-neural-network-luau` into `main` (PR #4).
-- ⬜ Add a changelog and version number in `src/`, written into the bundle header.
+- ✅ Changelog (`CHANGELOG.md`) and version in `Core.VERSION`, written into the bundle header.
 - ⬜ Add a Lune smoke test once a Lune binary is available in CI (the local download was blocked).
 - ⬜ Pin the Lua runtime version used by tests so results match across machines.
 
