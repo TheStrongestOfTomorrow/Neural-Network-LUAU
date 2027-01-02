@@ -327,6 +327,22 @@ function UI.fit()
 	f.Position = UDim2.fromOffset(x, y)
 end
 
+-- Keep the 🧠 button on screen for the current screen size.
+function UI.fitMini()
+	local m = UI.mini
+	if not m then
+		return
+	end
+	local vw, vh = viewport()
+	local px, py = pixelPos(m)
+	local sz = m.AbsoluteSize
+	local w = (sz and sz.X > 0) and sz.X or 42
+	local h = (sz and sz.Y > 0) and sz.Y or 42
+	local x, y = Layout.clampPosition(px, py, w, h, vw, vh)
+	m.Position = UDim2.fromOffset(x, y)
+	UI.miniPos = { x, y }
+end
+
 -- Put the 🧠 button and the panel back at their default spots.
 function UI.resetLayout()
 	UI.miniPos = nil
@@ -1078,6 +1094,19 @@ function UI.build()
 	}, sg)
 	corner(f, 10)
 	UI.frame = f
+	-- Rotating a phone or resizing the window must not strand the panel or the button off-screen.
+	local cam = workspace.CurrentCamera
+	if cam and cam.GetPropertyChangedSignal then
+		local okSignal, sig = pcall(function()
+			return cam:GetPropertyChangedSignal("ViewportSize")
+		end)
+		if okSignal and sig then
+			track(sig:Connect(function()
+				UI.fit()
+				UI.fitMini()
+			end))
+		end
+	end
 
 	-- Header: title, active-brain line, close
 	local header = new("Frame", {
