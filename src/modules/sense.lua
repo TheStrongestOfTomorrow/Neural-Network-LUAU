@@ -169,24 +169,6 @@ function Logic.hookPrompts()
 	end
 end
 
--- Replay a learned trigger, only once confidence is high enough.
-function Logic.simulate(key)
-	local e = Logic.learned[key]
-	if not e or e.confidence < 40 then
-		return false, "Low confidence"
-	end
-	if e.type == "remote" and e.remote then
-		pcall(function()
-			e.remote:FireServer(table.unpack(e.args or {}))
-		end)
-		return true, "Remote fired"
-	elseif e.type == "prompt" and e.prompt and fireproximityprompt then
-		pcall(fireproximityprompt, e.prompt)
-		return true, "Prompt fired"
-	end
-	return false, "Not supported here"
-end
-
 function Logic.count()
 	local n = 0
 	for _ in pairs(Logic.learned) do

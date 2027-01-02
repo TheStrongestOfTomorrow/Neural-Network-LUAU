@@ -163,6 +163,15 @@ game or a real executor. Only the user's testing can do that.
 - Still open: enemy learning (held until the user reports testing), full UI redesign, the ghost-replay
   token question, and the lend failure cause (needs the user's toast or log text).
 
+### Decisions (user, this branch)
+
+- **Ghost replay does not spend tokens.** Replay is not learning, so it stays free. The token bar
+  drains only for recording, crowd tracking, and saves. Not a bug; do not change it.
+- **Enemy learning** stays on hold until the user reports on testing.
+- **Lend failure:** still open until the user sends the toast or log text from a failing run.
+- Removed dead code: `Hazard.isDeadly` and `Logic.simulate` (the latter fired learned remotes
+  and prompts with no caller). Hazard memory is already capped (`Hazard.CAP`, weakest dropped).
+
 ## Next tasks (in order)
 
 1. **Live test of routes, gaps, launch jumps, hazards, token drain, and lend** (user's report blocks next work) on a real game (kill bricks, spikes): mark start and goal, run Reach goal with
