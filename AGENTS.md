@@ -185,6 +185,18 @@ game or a real executor. Only the user's testing can do that.
 - Not done: phone check of the touch layout, UI redesign, and Phase 3 measurement items that need a
   live executor (chunked saves, replay accuracy, confidence calibration).
 
+### Session: branch arena/813a2c2e (UI cards)
+
+- Home and Brains pages use titled cards (`card()` in ui.lua). Control names and bindings are unchanged.
+- Settings and Tune pages were NOT restyled in this pass.
+- Still open, and NOT doable in this sandbox (need a live executor or a real game): Phase 2 items
+  marked 🟡, Phase 3 measurements (changed-save cost, replay accuracy, confidence calibration,
+  the Ghost one-frame-per-step gap), and Lune (no binary).
+- Still open, code work: learn timers; Vision.hits feeding decisions; chunked brain storage;
+  per-brain memory reduction; enemy avoidance from the learned profile (treated as enemy-learning work,
+  held with it).
+- Held by the user: enemy learning. Open: the lend failure.
+
 ## Next tasks (in order)
 
 1. **Live test of routes, gaps, launch jumps, hazards, token drain, and lend** (user's report blocks next work) on a real game (kill bricks, spikes): mark start and goal, run Reach goal with

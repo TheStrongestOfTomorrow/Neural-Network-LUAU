@@ -4240,6 +4240,38 @@ local function resizable(handle, target)
 end
 
 -- A labelled horizontal bar that fills from 0 to 100.
+-- A rounded card with a small accent heading. Cards group related controls on a page.
+local function card(page, title)
+	local f = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = Theme.c.panel,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+	}, page)
+	corner(f, 8)
+	new("UIPadding", {
+		PaddingLeft = UDim.new(0, 10),
+		PaddingRight = UDim.new(0, 10),
+		PaddingTop = UDim.new(0, 8),
+		PaddingBottom = UDim.new(0, 10),
+	}, f)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, f)
+	if title then
+		new("TextLabel", {
+			Text = title,
+			Size = UDim2.new(1, 0, 0, 14),
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.acc,
+			TextSize = 10,
+			Font = Enum.Font.GothamBold,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			LayoutOrder = 0,
+		}, f)
+	end
+	return f
+end
+
 local function barRow(page, key, title, color)
 	local row = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 18),
@@ -4565,22 +4597,25 @@ local function buildHome(page)
 		end))
 	end
 
-	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
-	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
-	UI.L.train = label(page, "", 30, Theme.c.warn, 10)
-	UI.L.stats = label(page, "", 14, Theme.c.txt, 11)
-	UI.L.perf = label(page, "", 14, Theme.c.dim, 10)
+	local now = card(page, "NOW")
+	UI.L.mode = label(now, "IDLE", 20, Theme.c.acc, 14, true)
+	UI.L.goal = label(now, "", 14, Theme.c.dim, 10)
+	UI.L.train = label(now, "", 30, Theme.c.warn, 10)
+	UI.L.stats = label(now, "", 14, Theme.c.txt, 11)
+	UI.L.perf = label(now, "", 14, Theme.c.dim, 10)
 
-	barRow(page, "tok", "🪙 Tokens", Theme.c.warn)
-	barRow(page, "move", "🏃 Movement", Theme.c.ok)
-	barRow(page, "ui", "🖱 UI clicks", Theme.c.acc)
-	barRow(page, "seq", "🧩 Overall", Color3.fromRGB(160, 110, 255))
+	local learning = card(page, "LEARNING")
+	barRow(learning, "tok", "🪙 Tokens", Theme.c.warn)
+	barRow(learning, "move", "🏃 Movement", Theme.c.ok)
+	barRow(learning, "ui", "🖱 UI clicks", Theme.c.acc)
+	barRow(learning, "seq", "🧩 Overall", Color3.fromRGB(160, 110, 255))
 
+	local controls = card(page, "CONTROLS")
 	local grid = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 110),
 		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, page)
+		LayoutOrder = 1,
+	}, controls)
 	new("UIGridLayout", {
 		CellSize = UDim2.new(0.5, -4, 0, 30),
 		CellPadding = UDim2.new(0, 8, 0, 8),
@@ -4633,12 +4668,14 @@ local function buildHome(page)
 end
 
 local function buildBrains(page)
-	local newBtn = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	local makeCard = card(page, "NEW")
+	local newBtn = button(makeCard, "", UDim2.new(1, 0, 0, 30), Theme.c.ok)
 	newBtn.Text = "＋ New brain for " .. Brain.placeName()
 	track(newBtn.MouseButton1Click:Connect(UI.create))
 
+	local saved = card(page, "SAVED BRAINS")
 	label(
-		page,
+		saved,
 		"Every brain is kept. Nothing loads by itself: tap Load on the one you want. A game can have many brains.",
 		30,
 		Theme.c.dim,
@@ -4646,11 +4683,12 @@ local function buildBrains(page)
 	)
 
 	-- Share: export the loaded brain as a plain JSON file, or import files you dropped in AdaptivityAI/imports.
+	local shareCard = card(page, "SHARE")
 	local shareRow = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 30),
 		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, page)
+		LayoutOrder = 1,
+	}, shareCard)
 	local exportBtn = button(shareRow, "📤 Export loaded brain", UDim2.new(0.5, -3, 1, 0), Theme.c.acc)
 	exportBtn.Position = UDim2.new(0, 0, 0, 0)
 	track(exportBtn.MouseButton1Click:Connect(function()
@@ -4681,8 +4719,8 @@ local function buildBrains(page)
 		Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, page)
+		LayoutOrder = 2,
+	}, saved)
 	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
 	UI.holder = holder
 end

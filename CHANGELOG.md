@@ -18,3 +18,4 @@ the bundle header shows the same version.
 - Brain export to `AdaptivityAI/exports/` and import from `AdaptivityAI/imports/` as new brains.
 - First-run card on Home (shown once).
 - Test dependency pinned in `requirements-test.txt`.
+- UI: Home and Brains pages grouped into titled cards.
