@@ -1,0 +1,2 @@
+# Test-only dependency. Runtime tests run the bundle in Lua 5.5 through lupa.
+lupa==2.9

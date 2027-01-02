@@ -172,6 +172,19 @@ game or a real executor. Only the user's testing can do that.
 - Removed dead code: `Hazard.isDeadly` and `Logic.simulate` (the latter fired learned remotes
   and prompts with no caller). Hazard memory is already capped (`Hazard.CAP`, weakest dropped).
 
+### Session: branch arena/e6efe24c (Phase 4 usability)
+
+- Brain export: `Brain.export(id)` writes the brain to `AdaptivityAI/exports/<id>.json`.
+- Brain import: `Brain.importText` / `Brain.importFolder` make NEW brains from JSON in
+  `AdaptivityAI/imports/`. Imported files are deleted; broken files are kept and counted as skipped.
+- First-run card on Home, shown once (`Core.Settings.introSeen`, saved in settings.json).
+- Game name shown on brain rows (already there); test dependency pinned in `requirements-test.txt`.
+- Test: `tests/runtime/share_scenarios.lua`.
+- Held, not started: enemy learning (until the user reports testing). Lend failure: open, needs the
+  user's toast or log text. Ghost replay stays free of tokens (decided).
+- Not done: phone check of the touch layout, UI redesign, and Phase 3 measurement items that need a
+  live executor (chunked saves, replay accuracy, confidence calibration).
+
 ## Next tasks (in order)
 
 1. **Live test of routes, gaps, launch jumps, hazards, token drain, and lend** (user's report blocks next work) on a real game (kill bricks, spikes): mark start and goal, run Reach goal with

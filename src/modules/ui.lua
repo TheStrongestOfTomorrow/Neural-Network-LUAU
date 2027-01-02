@@ -503,6 +503,38 @@ end
 -- ============================================================
 
 local function buildHome(page)
+	-- First-run card: says what the AI does, shown once until dismissed.
+	if not Core.Settings.introSeen then
+		local card = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundColor3 = Theme.c.panel,
+			BorderSizePixel = 0,
+			LayoutOrder = nextOrder(),
+		}, page)
+		corner(card, 8)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 8) }, card)
+		new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, card)
+		new("TextLabel", {
+			Text = "👋 How this works\n1. Load or create a brain (🧠 Brains).\n2. Observe (👁) while you play: it records what you do.\n3. Replay (👻 / 🤖) once confidence is high enough. Low confidence = train more.\nEverything is saved on this device. No internet, no keys.",
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			TextColor3 = Theme.c.txt,
+			TextSize = 11,
+			Font = Enum.Font.Gotham,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			LayoutOrder = 1,
+		}, card)
+		local gotIt = button(card, "Got it", UDim2.new(1, 0, 0, 26), Theme.c.ok)
+		track(gotIt.MouseButton1Click:Connect(function()
+			Core.Settings.introSeen = true
+			Brain.saveSettings()
+			card.Visible = false
+		end))
+	end
+
 	UI.L.mode = label(page, "IDLE", 20, Theme.c.acc, 14, true)
 	UI.L.goal = label(page, "", 14, Theme.c.dim, 10)
 	UI.L.train = label(page, "", 30, Theme.c.warn, 10)
@@ -582,6 +614,38 @@ local function buildBrains(page)
 		Theme.c.dim,
 		10
 	)
+
+	-- Share: export the loaded brain as a plain JSON file, or import files you dropped in AdaptivityAI/imports.
+	local shareRow = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, page)
+	local exportBtn = button(shareRow, "📤 Export loaded brain", UDim2.new(0.5, -3, 1, 0), Theme.c.acc)
+	exportBtn.Position = UDim2.new(0, 0, 0, 0)
+	track(exportBtn.MouseButton1Click:Connect(function()
+		if not Brain.isActive() then
+			UI.toast("Load a brain first")
+			return
+		end
+		local path, why = Brain.export(Core.Brain.id)
+		if path then
+			UI.toast("📤 Saved to " .. path)
+		else
+			UI.toast("⚠️ Export failed: " .. tostring(why))
+		end
+	end))
+	local importBtn = button(shareRow, "📥 Import brain files", UDim2.new(0.5, -3, 1, 0), Theme.c.acc)
+	importBtn.Position = UDim2.new(0.5, 3, 0, 0)
+	track(importBtn.MouseButton1Click:Connect(function()
+		local imported, skipped = Brain.importFolder()
+		if imported == 0 and skipped == 0 then
+			UI.toast("No brain files in AdaptivityAI/imports")
+		else
+			UI.toast(string.format("📥 Imported %d brain(s)%s", imported, skipped > 0 and (", skipped " .. skipped) or ""))
+		end
+		UI.renderBrains()
+	end))
 
 	local holder = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 0),
