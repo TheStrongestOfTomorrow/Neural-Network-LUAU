@@ -15,3 +15,6 @@ the bundle header shows the same version.
 - Explore no longer picks cells with a known killer underfoot.
 - Lend shows a message when the character is not loaded.
 - Removed dead code (`Hazard.isDeadly`, `Logic.simulate`).
+- Brain export to `AdaptivityAI/exports/` and import from `AdaptivityAI/imports/` as new brains.
+- First-run card on Home (shown once).
+- Test dependency pinned in `requirements-test.txt`.

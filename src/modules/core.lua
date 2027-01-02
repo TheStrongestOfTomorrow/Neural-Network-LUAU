@@ -47,6 +47,8 @@ Core.Settings = {
 	clones = 1,
 	cloneBehaviors = { "explore" },
 	keys = { observe = "G", ghost = "H", clone = "K", reclaim = "F", gui = "J" },
+	-- The first-run card on Home. Dismissed once; stays dismissed.
+	introSeen = false,
 }
 
 -- The active brain. Brain.lua owns this table; it is inactive until the user

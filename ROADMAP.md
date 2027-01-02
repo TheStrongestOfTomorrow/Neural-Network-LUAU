@@ -91,9 +91,9 @@ Update it when a phase finishes.
 
 ## Phase 4: Usability
 
-- ⬜ First-run setup panel: explain what the brain is learning and why replay waits for confidence.
-- ⬜ Brain import and export as a plain JSON file, so users can share brains without a server.
-- ⬜ Clearer per-game brain names, taken from the game's name where the executor exposes it.
+- ✅ First-run card on Home: explains observe, replay, and confidence. Shown once, then dismissed for good (`introSeen` in settings).
+- ✅ Brain export (📤 writes the loaded brain to `AdaptivityAI/exports/`) and import (📥 reads JSON files dropped in `AdaptivityAI/imports/` as new brains; imported files are deleted so they cannot import twice).
+- ✅ Brain rows and the panel subtitle show the game name (from the marketplace name, when the executor exposes it).
 - ✅ Keyboard shortcut to toggle the panel (J by default; set in `settings.json`).
 - ✅ Mobile layout: the 🧠 button moves by touch, the panel fits the screen and follows rotation, and controls are finger-sized on touch. Checked by tests, not yet on a phone; a phone check is still needed.
 
@@ -102,7 +102,7 @@ Update it when a phase finishes.
 - ✅ Merged `arena/b4beafc2-neural-network-luau` into `main` (PR #4).
 - ✅ Changelog (`CHANGELOG.md`) and version in `Core.VERSION`, written into the bundle header.
 - ⬜ Add a Lune smoke test once a Lune binary is available in CI (the local download was blocked).
-- ⬜ Pin the Lua runtime version used by tests so results match across machines.
+- ✅ Test dependency pinned in `requirements-test.txt` (lupa).
 
 ---
 

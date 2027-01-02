@@ -22,6 +22,8 @@ local ROOT = "AdaptivityAI"
 local DIR = ROOT .. "/brains"
 local INDEX = ROOT .. "/index.json"
 local SETTINGS = ROOT .. "/settings.json"
+local EXPORTS = ROOT .. "/exports" -- brains written out as plain JSON to share
+local IMPORTS = ROOT .. "/imports" -- drop a brain JSON here, then use Import in the Brains tab
 -- Per-brain tuning. Every brain keeps its own values.
 local TUNE_DEFAULTS = {
 	method = "standard", -- standard | effective | moe | compact
@@ -268,6 +270,9 @@ function Brain.loadSettings()
 	end
 	if type(s.rays) == "number" then
 		Core.Settings.rays = math.clamp(math.floor(s.rays), 1, Core.RAYS_MAX)
+	end
+	if type(s.introSeen) == "boolean" then
+		Core.Settings.introSeen = s.introSeen
 	end
 	if type(s.keys) == "table" then
 		for k in pairs(Core.Settings.keys) do
@@ -755,6 +760,76 @@ function Brain.finetune()
 		keptSessions = #pl.sess,
 		keptCells = countKeys(pl.mental),
 	}
+end
+
+-- ============================================================
+-- Sharing: export a brain as a plain JSON file, import one as a NEW brain.
+-- Nothing is overwritten: an import always gets a fresh id.
+-- ============================================================
+
+-- Write one brain to AdaptivityAI/exports/<id>.json. Returns the path, or nil and a reason.
+function Brain.export(id)
+	if not findMeta(id) then
+		return nil, "that brain no longer exists"
+	end
+	if Brain.isActive() and Core.Brain.id == id then
+		Brain.save(true)
+	end
+	local raw = readJson(brainPath(id))
+	if not raw or type(raw.data) ~= "table" then
+		return nil, "brain file is missing or damaged"
+	end
+	Core.Exec.makeDir(EXPORTS)
+	local path = EXPORTS .. "/" .. id .. ".json"
+	writeJson(path, raw)
+	return path
+end
+
+-- Turn a brain JSON string into a new saved brain. Returns the new id, or nil and a reason.
+function Brain.importText(text)
+	local raw = decode(text)
+	if not raw or type(raw.data) ~= "table" or type(raw.data.sess) ~= "table" then
+		return nil, "not an AdaptivityAI brain file"
+	end
+	local now = os.time()
+	local base = (type(raw.name) == "string" and raw.name ~= "") and raw.name or "Imported brain"
+	local b = {
+		id = newId(),
+		name = base .. " (imported)",
+		placeId = PID,
+		placeName = Brain.placeName(),
+		created = now,
+		updated = now,
+		data = derived(raw.data),
+	}
+	writeBrain(b)
+	upsertMeta(b)
+	saveIndex()
+	return b.id
+end
+
+-- Import every .json file in AdaptivityAI/imports as a new brain, then delete each file
+-- so tapping Import twice cannot duplicate a brain. Returns imported count, skipped count.
+function Brain.importFolder()
+	local ok, list = pcall(function()
+		return listfiles and listfiles(IMPORTS) or {}
+	end)
+	if not ok or type(list) ~= "table" then
+		return 0, 0
+	end
+	local imported, skipped = 0, 0
+	for _, path in ipairs(list) do
+		if type(path) == "string" and string.match(path, "%.json$") then
+			local id = Brain.importText(Core.Exec.read(path))
+			if id then
+				imported += 1
+				Core.Exec.delete(path)
+			else
+				skipped += 1
+			end
+		end
+	end
+	return imported, skipped
 end
 
 return Brain

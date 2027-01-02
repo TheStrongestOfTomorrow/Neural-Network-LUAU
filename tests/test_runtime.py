@@ -120,6 +120,9 @@ class RuntimeTests(unittest.TestCase):
     def test_movable_button_fit_and_layout_reset(self):
         self.run_scenario("layout_scenarios.lua")
 
+    def test_brain_export_import_and_first_run_setting(self):
+        self.run_scenario("share_scenarios.lua")
+
     def test_legacy_import(self):
         legacy = (RUNTIME / "legacy_fixture.json").read_text(encoding="utf-8")
         self.run_scenario("legacy_scenarios.lua", seed={"AdaptivityAI/brain_111.json": legacy})
