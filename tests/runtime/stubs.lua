@@ -41,6 +41,7 @@ UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
 UDim2 = { new = function(xs, xo, ys, yo)
 	return { X = { Scale = xs or 0, Offset = xo or 0 }, Y = { Scale = ys or 0, Offset = yo or 0 } }
 end }
+UDim2.fromOffset = function(x, y) return UDim2.new(0, x, 0, y) end
 Color3 = { fromRGB = function(r, g, b) return { r, g, b } end,
 	new = function(r, g, b) return { r or 0, g or 0, b or 0 } end }
 RaycastParams = { new = function() return {} end }

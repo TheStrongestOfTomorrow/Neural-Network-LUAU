@@ -8,7 +8,6 @@ local Brain = require(script.Parent.brain)
 local Insight = require(script.Parent.insight)
 local Sense = require(script.Parent.sense)
 local Hazard = require(script.Parent.hazard)
-local Route = require(script.Parent.route)
 
 local Observer = { active = false, sess = nil, lastPos = Vector3.zero, acc = 0, wasAir = false }
 
@@ -27,7 +26,6 @@ local FALL_AIR = 1.0 -- seconds in the air before a landing counts as a fall, no
 local HAZARD_TOUCH = 2.0 -- seconds: a touch this recent is the suspect for a hurt or death
 local LEARN_ALPHA = 0.3 -- how fast learned speeds and profiles adapt (0..1)
 local MAX_TRACK = 8 -- moving parts sampled at once
-local LEAD = 0.6 -- seconds ahead to aim when walking to a moving part
 local COOLDOWN_MIN = 0.2 -- gaps shorter than this between effective uses are not cooldowns
 
 -- Weak keys: a part that is destroyed does not stay in memory here.
@@ -69,6 +67,7 @@ function Observer.start()
 		end)
 	end)
 	Core.toast("👁 Observer ON (learning from you)")
+	return true
 end
 
 function Observer.stop()
@@ -533,9 +532,9 @@ function Observer.finishEffect()
 			fx.canCollide = tostring(b.canCollide) .. " -> " .. tostring(a.canCollide)
 		end
 		if b.pos and a.pos then
-			local d = math.floor((a.pos - b.pos).Magnitude + 0.5)
-			if d > 0 then
-				fx.moved = d
+			local dist = math.floor((a.pos - b.pos).Magnitude + 0.5)
+			if dist > 0 then
+				fx.moved = dist
 			end
 		end
 		if next(fx) ~= nil then
@@ -552,15 +551,15 @@ function Observer.finishEffect()
 		end
 	end
 	if p.key and hasChange(effect) then
-		local now = os.clock()
+		local t0 = os.clock()
 		local last = Observer.lastHit[p.key]
 		local cds = Core.Brain.data and Core.Brain.data.cooldowns
-		if last and cds and now - last >= COOLDOWN_MIN then
-			local gap = now - last
+		if last and cds and t0 - last >= COOLDOWN_MIN then
+			local gap = t0 - last
 			cds[p.key] = cds[p.key] and math.min(cds[p.key], gap) or gap
 			Brain.touch()
 		end
-		Observer.lastHit[p.key] = now
+		Observer.lastHit[p.key] = t0
 	end
 	p.act.data.effect = effect
 end

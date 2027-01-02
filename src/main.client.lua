@@ -9,7 +9,7 @@
 	through the executor's file API.
 
 	Keys (PC):  G observe | H ghost replay | K clone (curious) | F reclaim | J panel
-	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|status|help
+	Chat:       /adapt observe|stop|clone|ghost|lend|reclaim|pause|save|brain|brains|unload|tokens|scan|triggers|layout|status|help
 
 	Brains: every game can have many brains. Load one in the Brains tab; nothing loads automatically.
 ]]

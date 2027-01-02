@@ -16,6 +16,7 @@ local Ghost = require(script.Parent.ghost)
 local Perf = require(script.Parent.perf)
 local Optimize = require(script.Parent.optimize)
 local Sense = require(script.Parent.sense)
+local Layout = require(script.Parent.layout)
 
 local UI = {
 	visible = true,
@@ -69,13 +70,15 @@ local function track(conn)
 end
 
 local function button(parent, text, size, color)
+	size = size or UDim2.new(1, 0, 0, 28)
+	local touch = Core.isMobile
 	local b = new("TextButton", {
 		Text = text,
-		Size = size or UDim2.new(1, 0, 0, 28),
+		Size = touch and UDim2.new(size.X.Scale, size.X.Offset, size.Y.Scale, Layout.tapHeight(size.Y.Offset, true)) or size,
 		BackgroundColor3 = color or Theme.c.acc,
 		TextColor3 = Theme.c.txt,
 		Font = Enum.Font.GothamBold,
-		TextSize = 11,
+		TextSize = touch and 12 or 11,
 		BorderSizePixel = 0,
 		LayoutOrder = nextOrder(),
 	}, parent)
@@ -126,18 +129,44 @@ local function isMove(i)
 	return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch
 end
 
-local function draggable(handle, target)
-	local active, startInput, startPos = false, nil, nil
+-- Screen size in pixels. Falls back to a common size when no camera is ready yet.
+local function viewport()
+	local cam = workspace.CurrentCamera
+	local v = cam and cam.ViewportSize
+	if v and type(v.X) == "number" and type(v.Y) == "number" and v.X > 0 then
+		return v.X, v.Y
+	end
+	return 1280, 720
+end
+
+-- Top-left of a GUI in pixels. Scale is resolved against the screen.
+local function pixelPos(gui)
+	local vw, vh = viewport()
+	local p = gui.Position
+	return p.X.Scale * vw + p.X.Offset, p.Y.Scale * vh + p.Y.Offset
+end
+
+-- Move a window, keeping it on screen. A press that never leaves its small
+-- area counts as a tap (onTap). Release is read from the whole screen, so a
+-- drag that ends off the handle still stops.
+local function draggable(handle, target, onTap, onMoved)
+	local active, startInput, startX, startY, moved = false, nil, 0, 0, false
 	track(handle.InputBegan:Connect(function(i)
 		if isPress(i) then
 			active = true
+			moved = false
 			startInput = i.Position
-			startPos = target.Position
+			startX, startY = pixelPos(target)
 		end
 	end))
-	track(handle.InputEnded:Connect(function(i)
-		if isPress(i) then
+	track(Core.UserInput.InputEnded:Connect(function(i)
+		if isPress(i) and active then
 			active = false
+			if not moved and onTap then
+				onTap()
+			elseif moved and onMoved then
+				onMoved()
+			end
 		end
 	end))
 	track(Core.UserInput.InputChanged:Connect(function(i)
@@ -145,7 +174,13 @@ local function draggable(handle, target)
 			return
 		end
 		local d = i.Position - startInput
-		target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		if not moved and Layout.isTap(d.X, d.Y) then
+			return
+		end
+		moved = true
+		local vw, vh = viewport()
+		local x, y = Layout.clampPosition(startX + d.X, startY + d.Y, target.AbsoluteSize.X, target.AbsoluteSize.Y, vw, vh)
+		target.Position = UDim2.fromOffset(x, y)
 	end))
 end
 
@@ -168,9 +203,9 @@ local function resizable(handle, target)
 			return
 		end
 		local d = i.Position - startInput
-		local w = math.clamp(startSize.X + d.X, 380, 640)
-		local h = math.clamp(startSize.Y + d.Y, 300, 560)
-		target.Size = UDim2.new(0, w, 0, h)
+		local vw, vh = viewport()
+		local w, h = Layout.fitSize(startSize.X + d.X, startSize.Y + d.Y, vw, vh, Layout.minWidth(Core.isMobile), Layout.MIN_H, 640, 560)
+		target.Size = UDim2.fromOffset(w, h)
 	end))
 end
 
@@ -278,10 +313,41 @@ function UI.toast(msg)
 	end)
 end
 
+-- Fit the panel to the current screen and keep it on screen.
+function UI.fit()
+	local f = UI.frame
+	if not f then
+		return
+	end
+	local vw, vh = viewport()
+	local w, h = Layout.fitSize(f.Size.X.Offset, f.Size.Y.Offset, vw, vh, Layout.minWidth(Core.isMobile), Layout.MIN_H, 640, 560)
+	f.Size = UDim2.fromOffset(w, h)
+	local px, py = pixelPos(f)
+	local x, y = Layout.clampPosition(px, py, w, h, vw, vh)
+	f.Position = UDim2.fromOffset(x, y)
+end
+
+-- Put the 🧠 button and the panel back at their default spots.
+function UI.resetLayout()
+	UI.miniPos = nil
+	UI.framePos = nil
+	if UI.mini then
+		UI.mini.Position = UDim2.new(0, 10, 0.4, 0)
+	end
+	if UI.frame then
+		UI.frame.Size = UDim2.new(0, 480, 0, 400)
+		UI.frame.Position = UDim2.new(0, 10, 0.1, 0)
+	end
+	UI.fit()
+end
+
 function UI.toggle()
 	UI.visible = not UI.visible
 	if UI.frame then
 		UI.frame.Visible = UI.visible
+		if UI.visible then
+			UI.fit()
+		end
 	end
 	if UI.mini then
 		UI.mini.Visible = not UI.visible
@@ -975,7 +1041,7 @@ function UI.build()
 	local mini = new("TextButton", {
 		Text = "🧠",
 		Size = UDim2.new(0, 42, 0, 42),
-		Position = UDim2.new(0, 10, 0.4, 0),
+		Position = UI.miniPos and UDim2.fromOffset(UI.miniPos[1], UI.miniPos[2]) or UDim2.new(0, 10, 0.4, 0),
 		BackgroundColor3 = Theme.c.acc,
 		TextColor3 = Color3.new(1, 1, 1),
 		Font = Enum.Font.GothamBold,
@@ -984,12 +1050,15 @@ function UI.build()
 		Visible = not UI.visible,
 	}, sg)
 	corner(mini, 21)
-	track(mini.MouseButton1Click:Connect(UI.toggle))
 	UI.mini = mini
+	-- A tap opens or closes the panel; a drag moves the button and remembers where it went.
+	draggable(mini, mini, UI.toggle, function()
+		UI.miniPos = { mini.Position.X.Offset, mini.Position.Y.Offset }
+	end)
 
 	local f = new("Frame", {
 		Size = UDim2.new(0, 480, 0, 400),
-		Position = UDim2.new(0, 10, 0.1, 0),
+		Position = UI.framePos and UDim2.fromOffset(UI.framePos[1], UI.framePos[2]) or UDim2.new(0, 10, 0.1, 0),
 		BackgroundColor3 = Theme.c.bg,
 		BorderSizePixel = 0,
 		Visible = UI.visible,
@@ -1036,7 +1105,9 @@ function UI.build()
 	}, header)
 	corner(close, 6)
 	track(close.MouseButton1Click:Connect(UI.toggle))
-	draggable(header, f)
+	draggable(header, f, nil, function()
+		UI.framePos = { f.Position.X.Offset, f.Position.Y.Offset }
+	end)
 
 	-- Tabs
 	local tabBar = new("Frame", {
