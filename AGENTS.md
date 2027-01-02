@@ -199,25 +199,23 @@ game or a real executor. Only the user's testing can do that.
 
 ## Next tasks (in order)
 
-1. **Live test of routes, gaps, launch jumps, hazards, token drain, and lend** (user's report blocks next work) on a real game (kill bricks, spikes): mark start and goal, run Reach goal with
-   2 to 4 clones, and report what blocks them (jump height, gaps, moving parts, doors). Tune
-   `Route.JUMP_UP`, `Route.JUMP_RANGE`, and the clone speed from what is seen. Also check the
-   cost of the raycast search on a phone (expansions per frame, `PLAN_EXPANSIONS`).
-2. **Vision rays into decisions:** `Vision.hits` is written and never read. Feed it to the planner (or
-   explore targets) so rays change choices, and make explore skip cells on known killers. Needs a test.
-3. **Changed brain saves still cost the same** (about 16 ms at 10 sessions, 78 ms at 50 sessions
-   of 200 actions in the Lua runtime, same as before). Only unchanged saves got cheaper. Next:
-   store sessions in chunk files and rewrite only the chunks that changed. Measure with
-   `tools/bench.py` ("brain save, changed") before and after. Note: the bench's JSON goes through
-   a Python bridge, so absolute numbers are high; compare relative changes only.
-4. **Enemy avoidance:** use the learned `foes` profile to step back when an enemy with a
-   high learned approach speed is close, instead of only swinging. Needs a test.
-5. **Live testing on the user's side:** run `dist/AdaptAI.lua` in an executor on a real game
-   and report what breaks. Fix what they report, then update ROADMAP.
-6. **Timers (open):** learn parts that change on a schedule without being touched.
-7. **Parts that move on their own:** platform learning samples touched parts only. Extend it
-   to parts near the player that the brain has seen before.
-8. Phase 3 and later items in ROADMAP.md (usability, repo hygiene).
+Held by the user (do not start): enemy learning and enemy avoidance (both use the enemy profile),
+and the lend failure (needs the user's toast or log text).
+
+1. **Live test on a real executor** (needs the user): run `dist/AdaptAI.lua` on a real game. Check
+   routes, gaps, launch jumps, hazards, token drain, the panel on a phone, and the redesigned
+   cards. Report what breaks, then update ROADMAP 🟡 items to ✅ or fix them.
+2. **Vision rays into decisions:** `Vision.hits` is still written and never read. Feed it to the
+   planner or explore so rays change choices. Explore already skips known killers (done). Needs a test.
+3. **Chunked brain storage:** store sessions in chunk files and rewrite only the chunks that changed.
+   Changed saves still cost the same (about 16 ms at 10 sessions, 78 ms at 50 in the Lua runtime).
+   Measure with `tools/bench.py` ("brain save, changed") before and after; compare relative changes only.
+4. **Learn timers:** parts that change on a schedule without being touched.
+5. **Parts that move on their own:** platform learning samples touched parts only. Extend it to
+   parts near the player that the brain has seen before.
+6. **Per-brain memory reduction:** compact session storage and map-cell merging, measured before and after.
+7. **Replay accuracy and confidence calibration:** need real replay data from a live run (item 1).
+8. **Lune smoke test:** needs a Lune binary in CI (not available here).
 
 ## Handoff log
 
@@ -279,6 +277,15 @@ Append one entry per session. Newest last.
   the toast or log says during a failing lend.
 - Runtime tests need `lupa` (`pip install lupa`). Without it, 10 tests skip silently.
 - Enemy learning is still not started (waiting on the user's test report).
+
+### Session: branch arena/4f9077b4 (Settings and Tune restyle)
+
+- Settings is grouped into LOOK & SPEED, TOKENS, RAYS & CLONES, and KEYS & DATA cards.
+  Tune is grouped into OPTIMIZER, SETTINGS, and FINE-TUNE cards. Every control name and binding is unchanged.
+- Home, Brains, Settings, and Tune now all use the `card()` helper. The UI redesign is built and tested in
+  the runtime harness only; it has not been seen on a real screen or phone.
+- The Next tasks list above was rewritten to match what is actually done and held.
+- Not done: live-executor items (need the user), the chunked-save refactor, timers, and Vision.hits.
 
 ## Research log
 

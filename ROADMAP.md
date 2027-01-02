@@ -91,7 +91,7 @@ Update it when a phase finishes.
 
 ## Phase 4: Usability
 
-- 🟡 UI redesign: Home is grouped into NOW, LEARNING, and CONTROLS cards; Brains into NEW, SAVED BRAINS, and SHARE cards. Built and tested in the runtime harness; not yet seen on a real screen or a phone.
+- 🟡 UI redesign: Home (NOW, LEARNING, CONTROLS), Brains (NEW, SAVED BRAINS, SHARE), Settings (LOOK & SPEED, TOKENS, RAYS & CLONES, KEYS & DATA), and Tune (OPTIMIZER, SETTINGS, FINE-TUNE) are grouped into cards. Built and tested in the runtime harness; not yet seen on a real screen or a phone.
 
 - ✅ First-run card on Home: explains observe, replay, and confidence. Shown once, then dismissed for good (`introSeen` in settings).
 - ✅ Brain export (📤 writes the loaded brain to `AdaptivityAI/exports/`) and import (📥 reads JSON files dropped in `AdaptivityAI/imports/` as new brains; imported files are deleted so they cannot import twice).

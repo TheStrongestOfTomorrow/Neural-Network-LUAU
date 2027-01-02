@@ -4726,22 +4726,24 @@ local function buildBrains(page)
 end
 
 local function buildSettings(page)
-	UI.B.theme = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	local look = card(page, "LOOK & SPEED")
+	UI.B.theme = button(look, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(UI.B.theme.MouseButton1Click:Connect(UI.toggleTheme))
 
-	UI.B.thinking = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	UI.B.thinking = button(look, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(UI.B.thinking.MouseButton1Click:Connect(UI.toggleThinking))
-	label(page, "Thinking is the token budget and the goal choices. Turn it off for faster replay with no waiting or deciding.", 30, Theme.c.dim, 10)
+	label(look, "Thinking is the token budget and the goal choices. Turn it off for faster replay with no waiting or deciding.", 30, Theme.c.dim, 10)
 
-	UI.B.speed = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	UI.B.speed = button(look, "", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(UI.B.speed.MouseButton1Click:Connect(UI.cycleSpeed))
 
-	UI.L.cap = label(page, "", 16, Theme.c.txt, 12, true)
+	local limits = card(page, "TOKENS, RAYS & CLONES")
+	UI.L.cap = label(limits, "", 16, Theme.c.txt, 12, true)
 	local row = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 		LayoutOrder = nextOrder(),
-	}, page)
+	}, limits)
 	local minus = button(row, "−100", UDim2.new(0.5, -4, 1, 0), Theme.c.brd)
 	minus.Position = UDim2.new(0, 0, 0, 0)
 	local plus = button(row, "+100", UDim2.new(0.5, -4, 1, 0), Theme.c.brd)
@@ -4754,12 +4756,12 @@ local function buildSettings(page)
 	end))
 
 	-- Raycasts: typed number, with steppers. The device tier can cap it lower.
-	UI.L.rays = label(page, "", 30, Theme.c.txt, 12, true)
+	UI.L.rays = label(limits, "", 30, Theme.c.txt, 12, true)
 	local rrow = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 		LayoutOrder = nextOrder(),
-	}, page)
+	}, limits)
 	local rminus = button(rrow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
 	rminus.Position = UDim2.new(0, 0, 0, 0)
 	local rplus = button(rrow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
@@ -4787,12 +4789,12 @@ local function buildSettings(page)
 	end))
 
 	-- Curious clones at once: typed number, with steppers. The device tier caps it.
-	UI.L.clones = label(page, "", 30, Theme.c.txt, 12, true)
+	UI.L.clones = label(limits, "", 30, Theme.c.txt, 12, true)
 	local crow = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 28),
 		BackgroundTransparency = 1,
 		LayoutOrder = nextOrder(),
-	}, page)
+	}, limits)
 	local cminus = button(crow, "−", UDim2.new(0, 34, 1, 0), Theme.c.brd)
 	cminus.Position = UDim2.new(0, 0, 0, 0)
 	local cplus = button(crow, "+", UDim2.new(0, 34, 1, 0), Theme.c.brd)
@@ -4825,13 +4827,14 @@ local function buildSettings(page)
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
 		LayoutOrder = nextOrder(),
-	}, page)
+	}, limits)
 	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, UI.cloneRows)
 	UI.cloneKey = ""
 
-	UI.L.keys = label(page, "", 44, Theme.c.dim, 10)
+	local data = card(page, "KEYS & DATA")
+	UI.L.keys = label(data, "", 44, Theme.c.dim, 10)
 
-	UI.B.unload = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.err)
+	UI.B.unload = button(data, "", UDim2.new(1, 0, 0, 30), Theme.c.err)
 	track(UI.B.unload.MouseButton1Click:Connect(function()
 		if not Brain.isActive() then
 			UI.toast("Nothing is loaded")
@@ -4846,13 +4849,13 @@ local function buildSettings(page)
 	end))
 
 	-- Moves the 🧠 button and the panel back to their default spots (same as /adapt layout).
-	local resetLayout = button(page, "🧭 Reset window positions", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	local resetLayout = button(data, "🧭 Reset window positions", UDim2.new(1, 0, 0, 30), Theme.c.brd)
 	track(resetLayout.MouseButton1Click:Connect(function()
 		UI.resetLayout()
 		UI.toast("🧭 Button and panel moved back")
 	end))
 
-	label(page, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
+	label(data, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
 end
 
 -- Typed or stepped clone count. Refused when out of range; capped by device tier.
@@ -4971,17 +4974,19 @@ local function needBrain()
 end
 
 local function buildTune(page)
-	UI.L.method = label(page, "", 16, Theme.c.acc, 12, true)
-	UI.L.methodDesc = label(page, "", 40, Theme.c.dim, 10)
-	UI.B.method = button(page, "", UDim2.new(1, 0, 0, 30), Theme.c.acc)
+	local method = card(page, "OPTIMIZER")
+	UI.L.method = label(method, "", 16, Theme.c.acc, 12, true)
+	UI.L.methodDesc = label(method, "", 40, Theme.c.dim, 10)
+	UI.B.method = button(method, "", UDim2.new(1, 0, 0, 30), Theme.c.acc)
 	track(UI.B.method.MouseButton1Click:Connect(UI.cycleMethod))
 
+	local steps = card(page, "SETTINGS")
 	for _, def in ipairs(TUNE_STEPS) do
 		local row = new("Frame", {
 			Size = UDim2.new(1, 0, 0, 28),
 			BackgroundTransparency = 1,
 			LayoutOrder = nextOrder(),
-		}, page)
+		}, steps)
 		new("TextLabel", {
 			Text = def.title,
 			Size = UDim2.new(0.5, 0, 1, 0),
@@ -5012,9 +5017,10 @@ local function buildTune(page)
 		end))
 	end
 
-	UI.B.finetune = button(page, "🎛 Fine-tune brain now", UDim2.new(1, 0, 0, 30), Theme.c.ok)
+	local finetune = card(page, "FINE-TUNE")
+	UI.B.finetune = button(finetune, "🎛 Fine-tune brain now", UDim2.new(1, 0, 0, 30), Theme.c.ok)
 	track(UI.B.finetune.MouseButton1Click:Connect(UI.finetune))
-	UI.L.tuneNote = label(page, TUNE_HINT, 56, Theme.c.dim, 10)
+	UI.L.tuneNote = label(finetune, TUNE_HINT, 56, Theme.c.dim, 10)
 end
 
 function UI.renderTune()
