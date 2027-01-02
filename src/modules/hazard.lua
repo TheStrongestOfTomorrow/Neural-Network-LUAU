@@ -86,12 +86,6 @@ function Hazard.verdict(pl, key)
 	return Hazard.verdictOf(pl.hazards[key])
 end
 
--- Is this part known to hurt? The planner avoids standing on these.
-function Hazard.isDeadly(part)
-	local pl = Brain.isActive() and Brain.ensurePlace() or nil
-	return Hazard.verdict(pl, Hazard.keyOf(part)) == "deadly"
-end
-
 -- Keep the memory bounded: drop the entry with the least evidence when over the cap.
 local function trim(pl)
 	local n, weakest, weakKey = 0, math.huge, nil

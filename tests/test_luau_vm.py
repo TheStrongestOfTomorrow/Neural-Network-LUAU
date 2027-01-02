@@ -12,7 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LUAU_TESTS = ROOT / "tests" / "luau"
-LUAU = os.environ.get("LUAU_BIN") or shutil.which("luau")
+_CANDIDATE = os.environ.get("LUAU_BIN") or shutil.which("luau")
+LUAU = _CANDIDATE if _CANDIDATE and os.path.isfile(_CANDIDATE) else None
 
 
 @unittest.skipUnless(LUAU, "luau binary not found (set LUAU_BIN or put luau on PATH)")
