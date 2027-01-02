@@ -4674,6 +4674,13 @@ local function buildSettings(page)
 		UI.renderSettings()
 	end))
 
+	-- Moves the 🧠 button and the panel back to their default spots (same as /adapt layout).
+	local resetLayout = button(page, "🧭 Reset window positions", UDim2.new(1, 0, 0, 30), Theme.c.brd)
+	track(resetLayout.MouseButton1Click:Connect(function()
+		UI.resetLayout()
+		UI.toast("🧭 Button and panel moved back")
+	end))
+
 	label(page, "Saved offline in AdaptivityAI/ (no internet, no API keys). Deleting a brain is the only thing that removes one.", 40, Theme.c.dim, 10)
 end
 
@@ -4993,6 +5000,11 @@ end
 -- ============================================================
 
 function UI.build()
+	-- Finger-sized controls on touch devices; the mouse layout keeps its original sizes.
+	local touch = Core.isMobile
+	local CLOSE_H = touch and 34 or 26
+	local TAB_H = touch and 34 or 28
+	local GRIP = touch and 28 or 16
 	Theme.set(Core.Settings.theme == "dark")
 	for _, c in ipairs(UI.conns) do
 		c:Disconnect()
@@ -5072,8 +5084,8 @@ function UI.build()
 	}, header)
 	local close = new("TextButton", {
 		Text = "✕",
-		Position = UDim2.new(1, -34, 0, 9),
-		Size = UDim2.new(0, 26, 0, 26),
+		Position = UDim2.new(1, -(CLOSE_H + 8), 0, (44 - CLOSE_H) / 2),
+		Size = UDim2.new(0, CLOSE_H, 0, CLOSE_H),
 		BackgroundColor3 = Theme.c.err,
 		TextColor3 = Color3.new(1, 1, 1),
 		Font = Enum.Font.GothamBold,
@@ -5089,7 +5101,7 @@ function UI.build()
 	-- Tabs
 	local tabBar = new("Frame", {
 		Position = UDim2.new(0, 0, 0, 46),
-		Size = UDim2.new(1, 0, 0, 28),
+		Size = UDim2.new(1, 0, 0, TAB_H),
 		BackgroundTransparency = 1,
 	}, f)
 	local defs = { { "home", "🏠 Home" }, { "brains", "🧠 Brains" }, { "tune", "🎛 Tune" }, { "settings", "⚙ Settings" } }
@@ -5114,8 +5126,8 @@ function UI.build()
 
 	-- Pages
 	local container = new("Frame", {
-		Position = UDim2.new(0, 0, 0, 80),
-		Size = UDim2.new(1, 0, 1, -80),
+		Position = UDim2.new(0, 0, 0, 46 + TAB_H + 6),
+		Size = UDim2.new(1, 0, 1, -(46 + TAB_H + 6)),
 		BackgroundTransparency = 1,
 		ClipsDescendants = true,
 	}, f)
@@ -5135,8 +5147,8 @@ function UI.build()
 	-- Resize grip
 	local grip = new("TextButton", {
 		Text = "",
-		Position = UDim2.new(1, -16, 1, -16),
-		Size = UDim2.new(0, 16, 0, 16),
+		Position = UDim2.new(1, -GRIP, 1, -GRIP),
+		Size = UDim2.new(0, GRIP, 0, GRIP),
 		BackgroundColor3 = Theme.c.acc,
 		BorderSizePixel = 0,
 		AutoButtonColor = false,
