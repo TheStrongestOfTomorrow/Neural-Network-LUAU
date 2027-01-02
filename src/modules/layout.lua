@@ -10,6 +10,7 @@ Layout.TAP_SLOP = 8 -- pixels a press may travel and still count as a tap
 Layout.MIN_W_MOUSE = 380 -- narrowest panel with a mouse
 Layout.MIN_W_TOUCH = 280 -- narrowest panel on a phone or tablet
 Layout.MIN_H = 300
+Layout.TOUCH_TARGET = 34 -- shortest tappable height on touch (a finger needs more than a mouse)
 
 -- Keep a window of size (w, h) fully on screen at top-left (x, y).
 -- A window larger than the screen is pinned to the top-left margin.
@@ -38,6 +39,14 @@ end
 -- Narrowest allowed panel for the input device.
 function Layout.minWidth(isTouch)
 	return isTouch and Layout.MIN_W_TOUCH or Layout.MIN_W_MOUSE
+end
+
+-- Height of a button: short buttons grow to a finger-sized target on touch.
+function Layout.tapHeight(h, isTouch)
+	if isTouch and h > 0 and h < Layout.TOUCH_TARGET then
+		return Layout.TOUCH_TARGET
+	end
+	return h
 end
 
 -- True when a press moved so little that it should count as a tap.

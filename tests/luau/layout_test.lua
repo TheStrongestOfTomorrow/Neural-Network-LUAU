@@ -44,6 +44,12 @@ check(Layout.isTap(0, 0), "no movement is a tap")
 check(Layout.isTap(3, 4), "a 5px wobble is still a tap")
 check(not Layout.isTap(10, 0), "a 10px move is a drag, not a tap")
 
+-- Touch targets: short buttons grow to a finger-sized height, mouse buttons do not.
+check(Layout.tapHeight(24, true) == Layout.TOUCH_TARGET, "a 24px button grows to the touch target on touch")
+check(Layout.tapHeight(24, false) == 24, "a 24px button stays 24px with a mouse")
+check(Layout.tapHeight(40, true) == 40, "a tall button is not shrunk on touch")
+check(Layout.tapHeight(0, true) == 0, "a zero-height element is left alone")
+
 if failures > 0 then
 	error(failures .. " layout check(s) failed")
 end

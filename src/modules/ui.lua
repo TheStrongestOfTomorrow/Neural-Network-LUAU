@@ -70,13 +70,15 @@ local function track(conn)
 end
 
 local function button(parent, text, size, color)
+	size = size or UDim2.new(1, 0, 0, 28)
+	local touch = Core.isMobile
 	local b = new("TextButton", {
 		Text = text,
-		Size = size or UDim2.new(1, 0, 0, 28),
+		Size = touch and UDim2.new(size.X.Scale, size.X.Offset, size.Y.Scale, Layout.tapHeight(size.Y.Offset, true)) or size,
 		BackgroundColor3 = color or Theme.c.acc,
 		TextColor3 = Theme.c.txt,
 		Font = Enum.Font.GothamBold,
-		TextSize = 11,
+		TextSize = touch and 12 or 11,
 		BorderSizePixel = 0,
 		LayoutOrder = nextOrder(),
 	}, parent)
